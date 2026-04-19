@@ -126,8 +126,8 @@ func (l *Logger) SetFileLevel(level LogLevel) {
 // formatMessage 格式化日志消息
 // 格式：[2026.04.01 09:16] [TAG] INFO    | file.go:123: test message
 func (l *Logger) formatMessage(level LogLevel, tag string, message string, file string, line int) string {
-	// 时间戳 [2026.04.01 09:16]
-	timestamp := time.Now().Format("2006.01.02 15:04")
+	// 时间戳 [2026-04-19 11:17:46]
+	timestamp := time.Now().Format("2006-01-02 15:04:05")
 
 	// 主标签 [WG-QUICK-WIN] 或自定义 tag
 	mainTag := l.tag
