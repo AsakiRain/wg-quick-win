@@ -1,0 +1,313 @@
+package wgconfig
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// TestDefaultGlobalConfig 测试默认全局配置
+func TestDefaultGlobalConfig(t *testing.T) {
+	cfg := DefaultGlobalConfig()
+
+	// 验证默认值
+	if cfg.Log.Level != "info" {
+		t.Errorf("Log.Level = %v, want info", cfg.Log.Level)
+	}
+
+	if !cfg.DDNS.Enabled {
+		t.Error("DDNS.Enabled should be true by default")
+	}
+
+	if cfg.DDNS.Interval != 60*time.Second {
+		t.Errorf("DDNS.Interval = %v, want 60s", cfg.DDNS.Interval)
+	}
+
+	if cfg.DDNS.HandshakeMax != 150*time.Second {
+		t.Errorf("DDNS.HandshakeMax = %v, want 150s", cfg.DDNS.HandshakeMax)
+	}
+
+	if cfg.WireGuard.MTU != 1420 {
+		t.Errorf("WireGuard.MTU = %v, want 1420", cfg.WireGuard.MTU)
+	}
+
+	if !cfg.WireGuard.RandomPort {
+		t.Error("WireGuard.RandomPort should be true by default")
+	}
+
+	if !cfg.EnhancedDNS.DoH.Enabled {
+		t.Error("EnhancedDNS.DoH.Enabled should be true by default")
+	}
+}
+
+// TestParseGlobalConfig 测试全局配置解析
+func TestParseGlobalConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.toml")
+
+	configContent := `
+[log]
+level = "debug"
+file = "C:\\ProgramData\\wg-quick-win\\logs\\service.log"
+console_level = "info"
+file_level = "debug"
+
+[start_on_boot]
+enabled = true
+skip_ifaces = ["wg-test"]
+only_ifaces = ["wg-home", "wg-work"]
+config_dir = "C:\\ProgramData\\wg-quick-win\\interfaces"
+
+[ddns]
+enabled = true
+interval = 120
+handshake_max = 200
+skip_ifaces = ["wg-static"]
+only_ifaces = ["wg-dynamic"]
+
+[enhanced_dns]
+default_resolver = "doh"
+
+[enhanced_dns.doh]
+enabled = true
+endpoints = ["https://dns.google/dns-query"]
+timeout = 15
+
+[wireguard]
+MTU = 1500
+random_port = false
+default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
+`
+
+	if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
+		t.Fatalf("Failed to write config file: %v", err)
+	}
+
+	cfg, err := ParseGlobalConfig(configFile)
+	if err != nil {
+		t.Fatalf("Failed to parse config: %v", err)
+	}
+
+	// 验证日志配置
+	if cfg.Log.Level != "debug" {
+		t.Errorf("Log.Level = %v, want debug", cfg.Log.Level)
+	}
+	if cfg.Log.File != "C:\\ProgramData\\wg-quick-win\\logs\\service.log" {
+		t.Errorf("Log.File = %v", cfg.Log.File)
+	}
+
+	// 验证开机启动配置
+	if !cfg.StartOnBoot.Enabled {
+		t.Error("StartOnBoot.Enabled should be true")
+	}
+	if len(cfg.StartOnBoot.SkipIfaces) != 1 || cfg.StartOnBoot.SkipIfaces[0] != "wg-test" {
+		t.Errorf("StartOnBoot.SkipIfaces = %v, want [wg-test]", cfg.StartOnBoot.SkipIfaces)
+	}
+	if len(cfg.StartOnBoot.OnlyIfaces) != 2 {
+		t.Errorf("StartOnBoot.OnlyIfaces = %v, want [wg-home, wg-work]", cfg.StartOnBoot.OnlyIfaces)
+	}
+
+	// 验证 DDNS 配置
+	if cfg.DDNS.Interval != 120*time.Second {
+		t.Errorf("DDNS.Interval = %v, want 120s", cfg.DDNS.Interval)
+	}
+	if cfg.DDNS.HandshakeMax != 200*time.Second {
+		t.Errorf("DDNS.HandshakeMax = %v, want 200s", cfg.DDNS.HandshakeMax)
+	}
+
+	// 验证 WireGuard 配置
+	if cfg.WireGuard.MTU != 1500 {
+		t.Errorf("WireGuard.MTU = %v, want 1500", cfg.WireGuard.MTU)
+	}
+	if cfg.WireGuard.RandomPort {
+		t.Error("WireGuard.RandomPort should be false")
+	}
+}
+
+// TestParseGlobalConfigNotExist 测试配置文件不存在的情况
+func TestParseGlobalConfigNotExist(t *testing.T) {
+	cfg, err := ParseGlobalConfig("C:\\nonexistent\\path\\config.toml")
+	if err != nil {
+		t.Fatalf("Expected no error for non-existent file, got: %v", err)
+	}
+
+	// 应该返回默认配置
+	if cfg == nil {
+		t.Fatal("Config should not be nil")
+	}
+	if cfg.Log.Level != "info" {
+		t.Errorf("Default Log.Level = %v, want info", cfg.Log.Level)
+	}
+}
+
+// TestSaveGlobalConfig 测试保存全局配置
+func TestSaveGlobalConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.toml")
+
+	cfg := DefaultGlobalConfig()
+	cfg.Log.Level = "warn"
+	// 注意：TOML 保存 Duration 为秒数，读取时也是秒数
+	// 90 秒 = 1 分 30 秒，保存后读取仍然是 90 秒
+
+	err := SaveGlobalConfig(configFile, cfg)
+	if err != nil {
+		t.Fatalf("Failed to save config: %v", err)
+	}
+
+	// 验证文件存在
+	if _, err := os.Stat(configFile); os.IsNotExist(err) {
+		t.Fatal("Config file should exist")
+	}
+
+	// 重新读取并验证
+	cfg2, err := ParseGlobalConfig(configFile)
+	if err != nil {
+		t.Fatalf("Failed to parse saved config: %v", err)
+	}
+
+	if cfg2.Log.Level != "warn" {
+		t.Errorf("Saved Log.Level = %v, want warn", cfg2.Log.Level)
+	}
+	// 验证 DDNS 配置被保存（默认值是 60 秒）
+	if cfg2.DDNS.Interval < 60*time.Second {
+		t.Errorf("Saved DDNS.Interval = %v, should be at least 60s", cfg2.DDNS.Interval)
+	}
+}
+
+// TestShouldStartOnBoot 测试开机启动判断逻辑
+func TestShouldStartOnBoot(t *testing.T) {
+	cfg := &AutoStartConfig{
+		Enabled:    true,
+		SkipIfaces: []string{"wg-skip"},
+		OnlyIfaces: []string{},
+	}
+
+	// 测试 skip_ifaces 逻辑
+	if !cfg.ShouldStartOnBoot("wg-normal") {
+		t.Error("wg-normal should start")
+	}
+	if cfg.ShouldStartOnBoot("wg-skip") {
+		t.Error("wg-skip should not start")
+	}
+
+	// 测试 only_ifaces 逻辑（优先级更高）
+	cfg.OnlyIfaces = []string{"wg-only"}
+	if !cfg.ShouldStartOnBoot("wg-only") {
+		t.Error("wg-only should start")
+	}
+	if cfg.ShouldStartOnBoot("wg-normal") {
+		t.Error("wg-normal should not start when only_ifaces is set")
+	}
+	if cfg.ShouldStartOnBoot("wg-skip") {
+		t.Error("wg-skip should not start when only_ifaces is set")
+	}
+
+	// 测试 disabled 逻辑
+	cfg.Enabled = false
+	if cfg.ShouldStartOnBoot("wg-only") {
+		t.Error("Should not start when disabled")
+	}
+}
+
+// TestShouldCheckDDNS 测试 DDNS 检查判断逻辑
+func TestShouldCheckDDNS(t *testing.T) {
+	cfg := &DDNSConfig{
+		Enabled:    true,
+		SkipIfaces: []string{"wg-skip"},
+		OnlyIfaces: []string{},
+	}
+
+	// 测试 skip_ifaces 逻辑
+	if !cfg.ShouldCheckDDNS("wg-normal") {
+		t.Error("wg-normal should check DDNS")
+	}
+	if cfg.ShouldCheckDDNS("wg-skip") {
+		t.Error("wg-skip should not check DDNS")
+	}
+
+	// 测试 only_ifaces 逻辑（优先级更高）
+	cfg.OnlyIfaces = []string{"wg-only"}
+	if !cfg.ShouldCheckDDNS("wg-only") {
+		t.Error("wg-only should check DDNS")
+	}
+	if cfg.ShouldCheckDDNS("wg-normal") {
+		t.Error("wg-normal should not check DDNS when only_ifaces is set")
+	}
+
+	// 测试 disabled 逻辑
+	cfg.Enabled = false
+	if cfg.ShouldCheckDDNS("wg-only") {
+		t.Error("Should not check DDNS when disabled")
+	}
+}
+
+// TestScanInterfaceConfigs 测试扫描配置目录
+func TestScanInterfaceConfigs(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 生成有效的测试密钥
+	privateKey := generateTestKey(t)
+	peerKey := generateTestKey(t)
+
+	config1 := `[Interface]
+PrivateKey = ` + privateKey.String() + `
+Address = 10.0.0.1/24
+
+[Peer]
+PublicKey = ` + peerKey.String() + `
+AllowedIPs = 0.0.0.0/0
+`
+
+	config2 := `[Interface]
+PrivateKey = ` + privateKey.String() + `
+Address = 10.0.1.1/24
+
+[Peer]
+PublicKey = ` + peerKey.String() + `
+AllowedIPs = 0.0.0.0/0
+`
+
+	// 写入配置文件
+	if err := os.WriteFile(filepath.Join(tmpDir, "wg0.conf"), []byte(config1), 0644); err != nil {
+		t.Fatalf("Failed to write wg0.conf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "wg1.conf"), []byte(config2), 0644); err != nil {
+		t.Fatalf("Failed to write wg1.conf: %v", err)
+	}
+	// 写入一个非配置文件（应该被忽略）
+	if err := os.WriteFile(filepath.Join(tmpDir, "readme.txt"), []byte("not a config"), 0644); err != nil {
+		t.Fatalf("Failed to write readme.txt: %v", err)
+	}
+
+	configs, err := ScanInterfaceConfigs(tmpDir)
+	if err != nil {
+		t.Fatalf("Failed to scan configs: %v", err)
+	}
+
+	if len(configs) != 2 {
+		t.Errorf("Scanned configs count = %v, want 2", len(configs))
+	}
+
+	if _, ok := configs["wg0"]; !ok {
+		t.Error("wg0 config should be found")
+	}
+	if _, ok := configs["wg1"]; !ok {
+		t.Error("wg1 config should be found")
+	}
+}
+
+// TestScanInterfaceConfigsEmpty 测试空目录扫描
+func TestScanInterfaceConfigsEmpty(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	configs, err := ScanInterfaceConfigs(tmpDir)
+	if err != nil {
+		t.Fatalf("Failed to scan empty directory: %v", err)
+	}
+
+	if len(configs) != 0 {
+		t.Errorf("Empty directory should return 0 configs, got %v", len(configs))
+	}
+}
