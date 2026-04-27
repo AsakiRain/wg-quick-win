@@ -1,0 +1,297 @@
+package resolver
+
+import (
+	"context"
+	"net"
+	"testing"
+	"time"
+)
+
+// TestCacheBasic 测试缓存基本功能
+func TestCacheBasic(t *testing.T) {
+	config := CacheConfig{
+		Size: 100,
+	}
+	cache := NewCache(config)
+
+	// 测试 Set 和 Get
+	host := "example.com"
+	record := &DNSRecord{
+		IPs:     []net.IP{net.ParseIP("93.184.216.34")},
+		Expires: time.Now().Add(5 * time.Minute),
+	}
+
+	cache.Set(host, record)
+
+	got, ok := cache.Get(host)
+	if !ok {
+		t.Error("缓存中应该存在记录")
+	}
+	if len(got.IPs) != 1 {
+		t.Errorf("期望 1 个 IP，得到 %d", len(got.IPs))
+	}
+	if !got.IPs[0].Equal(record.IPs[0]) {
+		t.Errorf("IP 不匹配：期望 %s, 得到 %s", record.IPs[0], got.IPs[0])
+	}
+}
+
+// TestCacheExpiration 测试缓存过期
+func TestCacheExpiration(t *testing.T) {
+	config := CacheConfig{
+		Size: 100,
+	}
+	cache := NewCache(config)
+
+	host := "expired.com"
+	record := &DNSRecord{
+		IPs:     []net.IP{net.ParseIP("1.2.3.4")},
+		Expires: time.Now().Add(-1 * time.Second), // 已过期
+	}
+
+	cache.Set(host, record)
+
+	_, ok := cache.Get(host)
+	if ok {
+		t.Error("过期的记录不应该被返回")
+	}
+}
+
+// TestCacheLRU 测试 LRU 淘汰
+func TestCacheLRU(t *testing.T) {
+	config := CacheConfig{
+		Size: 3,
+	}
+	cache := NewCache(config)
+
+	// 添加 3 条记录
+	cache.Set("host1.com", &DNSRecord{IPs: []net.IP{net.ParseIP("1.1.1.1")}, Expires: time.Now().Add(time.Hour)})
+	cache.Set("host2.com", &DNSRecord{IPs: []net.IP{net.ParseIP("2.2.2.2")}, Expires: time.Now().Add(time.Hour)})
+	cache.Set("host3.com", &DNSRecord{IPs: []net.IP{net.ParseIP("3.3.3.3")}, Expires: time.Now().Add(time.Hour)})
+
+	// 添加第 4 条，应该淘汰最旧的
+	cache.Set("host4.com", &DNSRecord{IPs: []net.IP{net.ParseIP("4.4.4.4")}, Expires: time.Now().Add(time.Hour)})
+
+	count, _ := cache.Stats()
+	if count != 3 {
+		t.Errorf("缓存大小应该是 3，得到 %d", count)
+	}
+
+	// host1.com 应该被淘汰
+	_, ok := cache.Get("host1.com")
+	if ok {
+		t.Error("host1.com 应该被淘汰")
+	}
+}
+
+// TestCacheDelete 测试删除缓存
+func TestCacheDelete(t *testing.T) {
+	config := CacheConfig{
+		Size: 100,
+	}
+	cache := NewCache(config)
+
+	host := "todelete.com"
+	cache.Set(host, &DNSRecord{IPs: []net.IP{net.ParseIP("5.5.5.5")}, Expires: time.Now().Add(time.Hour)})
+
+	cache.Delete(host)
+
+	_, ok := cache.Get(host)
+	if ok {
+		t.Error("删除后不应该存在")
+	}
+}
+
+// TestCacheClear 测试清空缓存
+func TestCacheClear(t *testing.T) {
+	config := CacheConfig{
+		Size: 100,
+	}
+	cache := NewCache(config)
+
+	// 添加一些记录
+	cache.Set("host1.com", &DNSRecord{IPs: []net.IP{net.ParseIP("1.1.1.1")}, Expires: time.Now().Add(time.Hour)})
+	cache.Set("host2.com", &DNSRecord{IPs: []net.IP{net.ParseIP("2.2.2.2")}, Expires: time.Now().Add(time.Hour)})
+
+	cache.Clear()
+
+	count, _ := cache.Stats()
+	if count != 0 {
+		t.Errorf("清空后缓存大小应该是 0，得到 %d", count)
+	}
+}
+
+// TestCachingResolver 测试带缓存的解析器
+func TestCachingResolver(t *testing.T) {
+	// 使用 mock 基础解析器
+	mockBase := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		},
+	}
+
+	config := CacheConfig{
+		Enabled:    true,
+		Size:       100,
+		DefaultTTL: 5 * time.Minute,
+	}
+
+	resolver := NewCachingResolver(mockBase, config)
+	ctx := context.Background()
+
+	// 第一次解析
+	ips1, err := resolver.Resolve(ctx, "test.com")
+	if err != nil {
+		t.Errorf("第一次解析失败：%v", err)
+	}
+
+	// 第二次解析（应该命中缓存）
+	ips2, err := resolver.Resolve(ctx, "test.com")
+	if err != nil {
+		t.Errorf("第二次解析失败：%v", err)
+	}
+
+	if len(ips1) != 1 || len(ips2) != 1 {
+		t.Error("IP 数量不正确")
+	}
+
+	// 验证缓存统计
+	count, _ := resolver.CacheStats()
+	if count != 1 {
+		t.Errorf("缓存应该有 1 条记录，得到 %d", count)
+	}
+}
+
+// TestCachingResolverNegative 测试否定缓存
+func TestCachingResolverNegative(t *testing.T) {
+	mockBase := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string) ([]net.IP, error) {
+			return nil, &net.DNSError{Err: "NXDOMAIN", Name: host}
+		},
+	}
+
+	config := CacheConfig{
+		Enabled:     true,
+		Size:        100,
+		NegativeTTL: 1 * time.Minute,
+	}
+
+	resolver := NewCachingResolver(mockBase, config)
+	ctx := context.Background()
+
+	// 第一次解析（失败）
+	_, err := resolver.Resolve(ctx, "nonexistent.com")
+	if err == nil {
+		t.Error("应该返回错误")
+	}
+
+	// 第二次解析（应该命中否定缓存）
+	_, err = resolver.Resolve(ctx, "nonexistent.com")
+	if err == nil {
+		t.Error("应该返回错误（否定缓存）")
+	}
+}
+
+// TestCachingResolverInvalidate 测试使缓存失效
+func TestCachingResolverInvalidate(t *testing.T) {
+	callCount := 0
+	mockBase := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string) ([]net.IP, error) {
+			callCount++
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		},
+	}
+
+	config := CacheConfig{
+		Enabled:    true,
+		Size:       100,
+		DefaultTTL: 5 * time.Minute,
+	}
+
+	resolver := NewCachingResolver(mockBase, config)
+	ctx := context.Background()
+
+	// 第一次解析
+	resolver.Resolve(ctx, "test.com")
+
+	// 第二次解析（命中缓存）
+	resolver.Resolve(ctx, "test.com")
+
+	// 使缓存失效
+	resolver.Invalidate("test.com")
+
+	// 第三次解析（应该再次调用基础解析器）
+	resolver.Resolve(ctx, "test.com")
+
+	if callCount != 2 {
+		t.Errorf("基础解析器应该被调用 2 次，实际 %d 次", callCount)
+	}
+}
+
+// TestSystemResolver 测试系统解析器
+func TestSystemResolver(t *testing.T) {
+	config := SystemConfig{
+		Timeout: 5 * time.Second,
+	}
+	resolver := NewSystemResolver(config)
+	ctx := context.Background()
+
+	// 测试解析 localhost
+	ips, err := resolver.Resolve(ctx, "localhost")
+	if err != nil {
+		t.Skipf("跳过测试（可能无网络）：%v", err)
+	}
+
+	if len(ips) == 0 {
+		t.Error("localhost 应该至少返回一个 IP")
+	}
+}
+
+// TestResolverFactory 测试解析器工厂
+func TestResolverFactory(t *testing.T) {
+	// 测试默认系统解析器
+	config := ResolverConfig{
+		DefaultResolver: "system",
+		System: SystemConfig{
+			Timeout: 5 * time.Second,
+		},
+	}
+
+	resolver, err := NewResolver(config)
+	if err != nil {
+		t.Fatalf("创建解析器失败：%v", err)
+	}
+
+	if resolver.Name() != "system" {
+		t.Errorf("期望解析器名称为 system，得到 %s", resolver.Name())
+	}
+
+	// 测试带缓存的解析器
+	config.Cache.Enabled = true
+	config.Cache.Size = 100
+
+	resolver, err = NewResolver(config)
+	if err != nil {
+		t.Fatalf("创建带缓存的解析器失败：%v", err)
+	}
+
+	expectedName := "system+cache"
+	if resolver.Name() != expectedName {
+		t.Errorf("期望解析器名称为 %s，得到 %s", expectedName, resolver.Name())
+	}
+}
+
+// mockResolver 模拟解析器用于测试
+type mockResolver struct {
+	resolveFunc func(ctx context.Context, host string) ([]net.IP, error)
+}
+
+func (m *mockResolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
+	if m.resolveFunc != nil {
+		return m.resolveFunc(ctx, host)
+	}
+	return nil, nil
+}
+
+func (m *mockResolver) Name() string {
+	return "mock"
+}
