@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 // Status 表示接口实例状态。
@@ -18,22 +20,31 @@ type Status struct {
 	WgBin   string
 }
 
+type ifaceHooks struct {
+	preDown  []string
+	postDown []string
+}
+
 // WgBinManager 管理多个 WireGuard 用户态实例。
 type WgBinManager struct {
 	mu          sync.RWMutex
 	instances   map[string]*WgBinInstance
+	hooks       map[string]ifaceHooks
 	defaultBin  string
 	configDir   string
 	newInstance func(name, bin string) *WgBinInstance
+	newUAPI     func(iface string) (*UAPIClient, error)
 }
 
 // NewWgBinManager 创建管理器。
 func NewWgBinManager(defaultBin, configDir string) *WgBinManager {
 	return &WgBinManager{
 		instances:   make(map[string]*WgBinInstance),
+		hooks:       make(map[string]ifaceHooks),
 		defaultBin:  defaultBin,
 		configDir:   configDir,
 		newInstance: NewWgBinInstance,
+		newUAPI:     NewUAPIClient,
 	}
 }
 
@@ -61,12 +72,36 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	}
 	inst := m.newInstance(cfg.Name, bin)
 	m.instances[cfg.Name] = inst
+	m.hooks[cfg.Name] = ifaceHooks{preDown: append([]string{}, cfg.PreDown...), postDown: append([]string{}, cfg.PostDown...)}
 	m.mu.Unlock()
 
+	if err := ExecuteHook(cfg.PreUp, cfg.Name); err != nil {
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+
 	if err := inst.Start(context.Background()); err != nil {
-		m.mu.Lock()
-		delete(m.instances, cfg.Name)
-		m.mu.Unlock()
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+
+	uapi, err := m.newUAPI(cfg.Name)
+	if err != nil {
+		_ = inst.Stop(2 * time.Second)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	defer uapi.Close()
+
+	if err := uapi.SetConfig(interfaceToWGConfig(cfg)); err != nil {
+		_ = inst.Stop(2 * time.Second)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+
+	if err := ExecuteHook(cfg.PostUp, cfg.Name); err != nil {
+		_ = inst.Stop(2 * time.Second)
+		m.cleanupInstance(cfg.Name)
 		return err
 	}
 
@@ -76,6 +111,7 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		m.mu.Lock()
 		if cur, ok := m.instances[name]; ok && cur == i {
 			delete(m.instances, name)
+			delete(m.hooks, name)
 		}
 		m.mu.Unlock()
 	}(cfg.Name, inst)
@@ -87,19 +123,31 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 func (m *WgBinManager) StopInterface(name string) error {
 	m.mu.RLock()
 	inst, ok := m.instances[name]
+	h := m.hooks[name]
 	m.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("interface %s not found", name)
 	}
 
+	if err := ExecuteHook(h.preDown, name); err != nil {
+		return err
+	}
 	if err := inst.Stop(5 * time.Second); err != nil {
 		return err
 	}
+	if err := ExecuteHook(h.postDown, name); err != nil {
+		return err
+	}
 
+	m.cleanupInstance(name)
+	return nil
+}
+
+func (m *WgBinManager) cleanupInstance(name string) {
 	m.mu.Lock()
 	delete(m.instances, name)
+	delete(m.hooks, name)
 	m.mu.Unlock()
-	return nil
 }
 
 // GetStatus 获取接口状态。
@@ -136,4 +184,32 @@ func (m *WgBinManager) StopAll() {
 	for _, name := range names {
 		_ = m.StopInterface(name)
 	}
+}
+
+func interfaceToWGConfig(cfg *wgconfig.InterfaceConfig) *wgtypes.Config {
+	out := &wgtypes.Config{ReplacePeers: true}
+	if cfg == nil {
+		return out
+	}
+
+	out.PrivateKey = &cfg.PrivateKey
+	for _, p := range cfg.Peers {
+		pc := wgtypes.PeerConfig{
+			PublicKey:         p.PublicKey,
+			ReplaceAllowedIPs: true,
+			AllowedIPs:        append([]net.IPNet(nil), p.AllowedIPs...),
+		}
+		if p.PresharedKey != nil {
+			pc.PresharedKey = p.PresharedKey
+		}
+		if p.Endpoint != nil {
+			pc.Endpoint = p.Endpoint
+		}
+		if p.Keepalive > 0 {
+			keepalive := p.Keepalive
+			pc.PersistentKeepaliveInterval = &keepalive
+		}
+		out.Peers = append(out.Peers, pc)
+	}
+	return out
 }

@@ -16,6 +16,9 @@ func TestWgBinManagerStartStop(t *testing.T) {
 		inst.Env = []string{"WG_HELPER_PROCESS=1"}
 		return inst
 	}
+	mgr.newUAPI = func(iface string) (*UAPIClient, error) {
+		return NewUAPIClientWithBackend(iface, &mockBackend{})
+	}
 
 	cfg := &wgconfig.InterfaceConfig{
 		Name:  "sleep",
@@ -69,6 +72,9 @@ func TestWgBinManagerDuplicateStart(t *testing.T) {
 		inst.Env = []string{"WG_HELPER_PROCESS=1"}
 		return inst
 	}
+	mgr.newUAPI = func(iface string) (*UAPIClient, error) {
+		return NewUAPIClientWithBackend(iface, &mockBackend{})
+	}
 	cfg := &wgconfig.InterfaceConfig{Name: "sleep", WgBin: os.Args[0]}
 
 	if err := mgr.StartInterface(cfg); err != nil {
@@ -88,6 +94,9 @@ func TestWgBinManagerAutoCleanupOnExit(t *testing.T) {
 		inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
 		inst.Env = []string{"WG_HELPER_PROCESS=1"}
 		return inst
+	}
+	mgr.newUAPI = func(iface string) (*UAPIClient, error) {
+		return NewUAPIClientWithBackend(iface, &mockBackend{})
 	}
 	cfg := &wgconfig.InterfaceConfig{Name: "exit3", WgBin: os.Args[0]}
 
