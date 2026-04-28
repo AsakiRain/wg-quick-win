@@ -1,0 +1,47 @@
+//go:build windows
+
+package daemon
+
+import (
+	"context"
+
+	"golang.org/x/sys/windows/svc"
+)
+
+// RunWindowsService 在 Windows SCM 下运行服务。
+func RunWindowsService(s *Service) error {
+	if s == nil {
+		return nil
+	}
+	return svc.Run(serviceName, &windowsServiceHandler{service: s})
+}
+
+type windowsServiceHandler struct {
+	service *Service
+}
+
+func (h *windowsServiceHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	const accepted = svc.AcceptStop | svc.AcceptShutdown
+	changes <- svc.Status{State: svc.StartPending}
+
+	_ = h.service.Start(context.Background())
+	changes <- svc.Status{State: svc.Running, Accepts: accepted}
+
+	for c := range r {
+		switch c.Cmd {
+		case svc.Interrogate:
+			changes <- c.CurrentStatus
+		case svc.Stop, svc.Shutdown:
+			changes <- svc.Status{State: svc.StopPending}
+			_ = h.service.Stop(context.Background())
+			changes <- svc.Status{State: svc.Stopped}
+			return false, 0
+		default:
+			// ignore other commands
+		}
+	}
+
+	_ = h.service.Stop(context.Background())
+	changes <- svc.Status{State: svc.Stopped}
+	return false, 0
+}
