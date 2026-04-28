@@ -43,7 +43,7 @@ func TestLogLevel(t *testing.T) {
 		{InfoLevel, "INFO"},
 		{WarnLevel, "WARN"},
 		{ErrorLevel, "ERROR"},
-		{CriticalLevel, "CRITICAL"},
+		{FatalLevel, "FATAL"},
 		{LogLevel(999), "UNKNOWN"},
 	}
 
@@ -74,10 +74,10 @@ func TestParseLogLevel(t *testing.T) {
 		{"WARNING", WarnLevel},
 		{"error", ErrorLevel},
 		{"ERROR", ErrorLevel},
-		{"critical", CriticalLevel},
-		{"CRITICAL", CriticalLevel},
-		{"fatal", CriticalLevel},
-		{"FATAL", CriticalLevel},
+		{"fatal", FatalLevel},
+		{"FATAL", FatalLevel},
+		{"critical", FatalLevel},
+		{"CRITICAL", FatalLevel},
 		{"unknown", InfoLevel},
 		{"", InfoLevel},
 	}
@@ -102,7 +102,6 @@ func TestLoggerBasic(t *testing.T) {
 	}
 
 	logger := New(cfg)
-	// 使用多路写入器，同时输出到控制台和 buf
 	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
 	logger.fileOut = &buf
 
@@ -111,12 +110,15 @@ func TestLoggerBasic(t *testing.T) {
 	logger.Info("info message")
 	logger.Warn("warn message")
 	logger.Error("error message")
-	logger.Critical("critical message")
+	logger.Fatal("fatal message")
+
+	// 等待异步队列处理完成
+	logger.Flush()
 
 	output := buf.String()
 
-	expectedLevels := []string{"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "CRITICAL"}
-	expectedMessages := []string{"trace message", "debug message", "info message", "warn message", "error message", "critical message"}
+	expectedLevels := []string{"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"}
+	expectedMessages := []string{"trace message", "debug message", "info message", "warn message", "error message", "fatal message"}
 
 	for i, level := range expectedLevels {
 		if !strings.Contains(output, level) {
@@ -152,6 +154,7 @@ func TestLoggerFormat(t *testing.T) {
 	logger.fileOut = &buf
 
 	logger.Info("test message")
+	logger.Flush()
 
 	output := buf.String()
 
@@ -187,6 +190,7 @@ func TestLoggerFormatf(t *testing.T) {
 
 	logger.Infof("user %s logged in from %s", "alice", "192.168.1.1")
 	logger.Debugf("count: %d, ratio: %.2f", 42, 3.14159)
+	logger.Flush()
 
 	output := buf.String()
 
@@ -216,7 +220,6 @@ func TestLoggerWithTag(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
 	logger.fileOut = &buf
 
-	// 首先使用原始 logger 记录
 	logger.Info("main message")
 
 	ddnsLogger := logger.WithTag("DDNS")
@@ -224,6 +227,8 @@ func TestLoggerWithTag(t *testing.T) {
 
 	uapiLogger := logger.WithTag("UAPI")
 	uapiLogger.Debug("UAPI connected")
+
+	logger.Flush()
 
 	output := buf.String()
 
@@ -259,12 +264,13 @@ func TestLoggerLevelFilter(t *testing.T) {
 	logger.Info("info should be filtered")
 	logger.Warn("warn should pass")
 	logger.Error("error should pass")
-	logger.Critical("critical should pass")
+	logger.Fatal("fatal should pass")
+
+	logger.Flush()
 
 	consoleOutput := consoleBuf.String()
 	fileOutput := fileBuf.String()
 
-	// 验证控制台输出
 	if strings.Contains(consoleOutput, "trace should be filtered") {
 		t.Error("TRACE should be filtered")
 	}
@@ -280,11 +286,10 @@ func TestLoggerLevelFilter(t *testing.T) {
 	if !strings.Contains(consoleOutput, "error should pass") {
 		t.Error("ERROR should pass on console")
 	}
-	if !strings.Contains(consoleOutput, "critical should pass") {
-		t.Error("CRITICAL should pass on console")
+	if !strings.Contains(consoleOutput, "fatal should pass") {
+		t.Error("FATAL should pass on console")
 	}
 
-	// 验证文件输出
 	if strings.Contains(fileOutput, "trace should be filtered") {
 		t.Error("TRACE should be filtered on file")
 	}
@@ -300,8 +305,8 @@ func TestLoggerLevelFilter(t *testing.T) {
 	if !strings.Contains(fileOutput, "error should pass") {
 		t.Error("ERROR should pass on file")
 	}
-	if !strings.Contains(fileOutput, "critical should pass") {
-		t.Error("CRITICAL should pass on file")
+	if !strings.Contains(fileOutput, "fatal should pass") {
+		t.Error("FATAL should pass on file")
 	}
 
 	fmt.Println("=== TestLoggerLevelFilter 输出示例 ===")
@@ -321,8 +326,8 @@ func TestLoggerSetLevel(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &consoleBuf)
 	logger.fileOut = &fileBuf
 
-	// 测试级别过滤：INFO < ERROR，应该被过滤
 	logger.Info("before level change")
+	logger.Flush()
 	if strings.Contains(consoleBuf.String(), "before level change") {
 		t.Error("INFO should be filtered at ERROR consoleLevel")
 	}
@@ -330,28 +335,25 @@ func TestLoggerSetLevel(t *testing.T) {
 		t.Error("INFO should be filtered at ERROR fileLevel")
 	}
 
-	// 修改控制台级别为 INFO
 	logger.SetConsoleLevel(InfoLevel)
 	consoleBuf.Reset()
 	fileBuf.Reset()
 
-	// 现在 INFO 应该能通过控制台输出
 	logger.Info("after console level change")
+	logger.Flush()
 	if !strings.Contains(consoleBuf.String(), "after console level change") {
 		t.Error("INFO should pass after console level change")
 	}
-	// 但 fileLevel 还是 ERROR，所以文件输出应该被过滤
 	if strings.Contains(fileBuf.String(), "after console level change") {
 		t.Error("INFO should still be filtered by fileLevel ERROR")
 	}
 
-	// 修改文件级别为 INFO
 	logger.SetFileLevel(InfoLevel)
 	consoleBuf.Reset()
 	fileBuf.Reset()
 
-	// 现在 INFO 应该能通过两个输出
 	logger.Info("after both levels changed")
+	logger.Flush()
 	if !strings.Contains(consoleBuf.String(), "after both levels changed") {
 		t.Error("INFO should pass after both levels changed")
 	}
@@ -376,12 +378,12 @@ func TestLoggerFileOutput(t *testing.T) {
 
 	logger := New(cfg)
 	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
-	// fileOut 单独使用文件
 
 	logger.Debug("debug to file only")
 	logger.Info("info to both")
 	logger.Error("error to both")
 
+	logger.Flush()
 	logger.Close()
 
 	content, err := os.ReadFile(logFile)
@@ -391,7 +393,6 @@ func TestLoggerFileOutput(t *testing.T) {
 
 	output := string(content)
 
-	// 验证文件包含 DEBUG 及以上级别的日志
 	if !strings.Contains(output, "debug to file only") {
 		t.Error("Log file should contain DEBUG level")
 	}
@@ -420,6 +421,8 @@ func TestLoggerDefaultLogger(t *testing.T) {
 	Info("global info message")
 	Errorf("global %s message", "error")
 
+	DefaultLogger.Flush()
+
 	output := buf.String()
 
 	if !strings.Contains(output, "global info message") {
@@ -428,8 +431,8 @@ func TestLoggerDefaultLogger(t *testing.T) {
 	if !strings.Contains(output, "global error message") {
 		t.Error("Global Errorf should work")
 	}
-	if !strings.Contains(output, "[WG-QUICK-WIN]") {
-		t.Error("Default logger should have WG-QUICK-WIN tag")
+	if !strings.Contains(output, "[wg-quick-win]") {
+		t.Error("Default logger should have wg-quick-win tag")
 	}
 
 	fmt.Println("=== TestLoggerDefaultLogger 输出示例 ===")
@@ -449,6 +452,7 @@ func TestLoggerCallerLocation(t *testing.T) {
 	logger.fileOut = &buf
 
 	logger.Info("test caller location")
+	logger.Flush()
 
 	output := buf.String()
 
@@ -486,6 +490,8 @@ func TestLoggerConcurrent(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		<-done
 	}
+
+	logger.Flush()
 
 	output := buf.String()
 	if len(output) == 0 {

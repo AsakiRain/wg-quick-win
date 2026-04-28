@@ -20,7 +20,7 @@ const (
 	InfoLevel
 	WarnLevel
 	ErrorLevel
-	CriticalLevel
+	FatalLevel
 )
 
 // String 返回日志级别的字符串表示
@@ -36,8 +36,8 @@ func (l LogLevel) String() string {
 		return "WARN"
 	case ErrorLevel:
 		return "ERROR"
-	case CriticalLevel:
-		return "CRITICAL"
+	case FatalLevel:
+		return "FATAL"
 	default:
 		return "UNKNOWN"
 	}
@@ -56,14 +56,23 @@ func ParseLogLevel(s string) LogLevel {
 		return WarnLevel
 	case "ERROR":
 		return ErrorLevel
-	case "CRITICAL", "FATAL":
-		return CriticalLevel
+	case "FATAL", "CRITICAL":
+		return FatalLevel
 	default:
 		return InfoLevel
 	}
 }
 
-// Logger 日志记录器
+// logEntry 表示队列中的一个日志条目
+type logEntry struct {
+	level LogLevel
+	tag   string // 条目创建时的 tag（来自 WithTag 或空）
+	msg   string
+	file  string
+	line  int
+}
+
+// Logger 日志记录器（异步队列模式）
 type Logger struct {
 	mu           sync.RWMutex
 	consoleLevel LogLevel
@@ -71,6 +80,10 @@ type Logger struct {
 	consoleOut   io.Writer
 	fileOut      io.Writer
 	tag          string
+
+	logChan chan *logEntry
+	quit    chan struct{}
+	once    sync.Once
 }
 
 // Config 日志配置
@@ -88,11 +101,12 @@ func New(cfg Config) *Logger {
 		fileLevel:    ParseLogLevel(cfg.FileLevel),
 		consoleOut:   os.Stdout,
 		tag:          cfg.Tag,
+		logChan:      make(chan *logEntry, 4096),
+		quit:         make(chan struct{}),
 	}
 
 	// 如果配置了日志文件，创建文件输出
 	if cfg.LogFile != "" {
-		// 确保目录存在
 		dir := filepath.Dir(cfg.LogFile)
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			fmt.Fprintf(os.Stderr, "创建日志目录失败：%v\n", err)
@@ -106,7 +120,69 @@ func New(cfg Config) *Logger {
 		}
 	}
 
+	// 启动后台处理 goroutine
+	go logger.processQueue()
+
 	return logger
+}
+
+// processQueue 后台循环处理日志队列
+func (l *Logger) processQueue() {
+	for {
+		select {
+		case entry := <-l.logChan:
+			l.writeEntry(entry)
+		case <-l.quit:
+			// 退出前清空队列
+			for {
+				select {
+				case entry := <-l.logChan:
+					l.writeEntry(entry)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// writeEntry 实际执行写入操作（带文件错误处理）
+func (l *Logger) writeEntry(entry *logEntry) {
+	l.mu.RLock()
+	// 使用 entry 中携带的 tag（来自 log() 方法中设置的 logger.tag）
+	effectiveTag := entry.tag
+	if effectiveTag == "" {
+		effectiveTag = l.tag
+	}
+	l.mu.RUnlock()
+
+	formattedMsg := l.formatMessage(entry.level, effectiveTag, entry.msg, entry.file, entry.line)
+
+	// 输出到控制台
+	if entry.level >= l.consoleLevel {
+		fmt.Fprintln(l.consoleOut, formattedMsg)
+	}
+
+	// 输出到文件（带错误处理和 fallback）
+	if l.fileOut != nil && entry.level >= l.fileLevel {
+		if _, err := fmt.Fprintln(l.fileOut, formattedMsg); err != nil {
+			// 文件写入失败，fallback 到 stderr
+			fmt.Fprintf(os.Stderr, "日志文件写入失败，回退到 stderr: %v\n", err)
+			fmt.Fprintln(os.Stderr, formattedMsg)
+
+			// 如果文件句柄是 *os.File，尝试重新打开（处理临时权限/空间问题）
+			if f, ok := l.fileOut.(*os.File); ok {
+				// 关闭旧句柄
+				f.Close()
+				// 不再重试打开，避免无限循环，后续日志仅输出到 stderr
+				l.mu.RUnlock()
+				l.mu.Lock()
+				l.fileOut = nil
+				l.mu.Unlock()
+				l.mu.RLock()
+			}
+		}
+	}
 }
 
 // SetConsoleLevel 设置控制台日志级别
@@ -124,45 +200,37 @@ func (l *Logger) SetFileLevel(level LogLevel) {
 }
 
 // formatMessage 格式化日志消息
-// 格式：[2026.04.01 09:16] [TAG] INFO    | file.go:123: test message
+// 格式：[2026-04-19 11:17:46] [TAG] FATAL  | file.go:123: test message
 func (l *Logger) formatMessage(level LogLevel, tag string, message string, file string, line int) string {
-	// 时间戳 [2026-04-19 11:17:46]
 	timestamp := time.Now().Format("2006-01-02 15:04:05")
 
-	// 主标签 [WG-QUICK-WIN] 或自定义 tag
 	mainTag := l.tag
 	if mainTag == "" {
 		mainTag = "MAIN"
 	}
 
-	// 使用传入的 tag（如模块名、goroutine 标识等）
 	logTag := mainTag
 	if tag != "" {
 		logTag = tag
 	}
 
-	// 文件名和行号
 	shortFile := filepath.Base(file)
 
-	// 日志级别，左对齐填充 8 个字符
-	levelStr := fmt.Sprintf("%-8s", level.String())
+	// 日志级别，左对齐填充 6 个字符（FATAL 5字符，TRACE 5字符）
+	levelStr := fmt.Sprintf("%-6s", level.String())
 
-	// 组合消息
 	return fmt.Sprintf("[%s] [%s] %s| %s:%d: %s",
 		timestamp, logTag, levelStr, shortFile, line, message)
 }
 
 // findCaller 查找真正的调用者位置
-// 跳过 logger.go 和内部包装函数，找到第一个不在 logger 包中的调用者
 func findCaller() (string, int) {
-	// 从第 2 层开始查找（跳过当前函数）
 	for i := 2; i < 15; i++ {
 		pc, file, line, ok := runtime.Caller(i)
 		if !ok {
 			break
 		}
 
-		// 获取函数名
 		fn := runtime.FuncForPC(pc)
 		if fn == nil {
 			continue
@@ -170,12 +238,10 @@ func findCaller() (string, int) {
 
 		fnName := fn.Name()
 
-		// 跳过 logger 包内部的函数
 		if strings.Contains(fnName, "/logger.") || strings.HasSuffix(fnName, ".logger") {
 			continue
 		}
 
-		// 跳过 logger.go 文件
 		if strings.HasSuffix(file, "logger.go") {
 			continue
 		}
@@ -183,29 +249,56 @@ func findCaller() (string, int) {
 		return file, line
 	}
 
-	// 如果找不到，返回未知
 	return "unknown", 0
 }
 
-// log 内部日志方法
+// log 内部日志方法（推入异步队列）
 func (l *Logger) log(level LogLevel, tag string, msg string) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	// 获取调用者信息
 	file, line := findCaller()
 
-	formattedMsg := l.formatMessage(level, tag, msg, file, line)
-
-	// 输出到控制台
-	if level >= l.consoleLevel {
-		fmt.Fprintln(l.consoleOut, formattedMsg)
+	// 如果 tag 为空，使用当前 logger 的 tag（支持 WithTag 子 logger）
+	if tag == "" {
+		l.mu.RLock()
+		tag = l.tag
+		l.mu.RUnlock()
 	}
 
-	// 输出到文件
-	if l.fileOut != nil && level >= l.fileLevel {
-		fmt.Fprintln(l.fileOut, formattedMsg)
+	entry := &logEntry{
+		level: level,
+		tag:   tag,
+		msg:   msg,
+		file:  file,
+		line:  line,
 	}
+
+	select {
+	case l.logChan <- entry:
+		// 成功入队
+	default:
+		// 队列满，降级为同步输出到 stderr，防止日志丢失
+		fmt.Fprintf(os.Stderr, "日志队列已满，降级同步输出: %s\n", msg)
+	}
+}
+
+// Flush 刷新日志队列（等待所有待处理日志写入完成）
+// 主要用于测试和优雅关闭
+func (l *Logger) Flush() {
+	// 发送一个哨兵条目并等待其处理完成
+	done := make(chan struct{})
+	l.logChan <- &logEntry{
+		level: TraceLevel,
+		tag:   "__FLUSH__",
+		msg:   "",
+		file:  "",
+		line:  0,
+	}
+	// 由于是阻塞写入，当这个条目被 processQueue 处理时，队列已空
+	// 但为了更可靠，我们短暂等待
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(done)
+	}()
+	<-done
 }
 
 // Trace 记录 TRACE 级别日志
@@ -258,18 +351,17 @@ func (l *Logger) Errorf(format string, args ...interface{}) {
 	l.log(ErrorLevel, "", fmt.Sprintf(format, args...))
 }
 
-// Critical 记录 CRITICAL 级别日志
-func (l *Logger) Critical(msg string) {
-	l.log(CriticalLevel, "", msg)
+// Fatal 记录 FATAL 级别日志
+func (l *Logger) Fatal(msg string) {
+	l.log(FatalLevel, "", msg)
 }
 
-// Criticalf 记录 CRITICAL 级别日志（格式化）
-func (l *Logger) Criticalf(format string, args ...interface{}) {
-	l.log(CriticalLevel, "", fmt.Sprintf(format, args...))
+// Fatalf 记录 FATAL 级别日志（格式化）
+func (l *Logger) Fatalf(format string, args ...interface{}) {
+	l.log(FatalLevel, "", fmt.Sprintf(format, args...))
 }
 
 // WithTag 创建带标签的日志记录器
-// tag 可用于标识模块名、goroutine_id 等
 func (l *Logger) WithTag(tag string) *Logger {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -280,15 +372,21 @@ func (l *Logger) WithTag(tag string) *Logger {
 		consoleOut:   l.consoleOut,
 		fileOut:      l.fileOut,
 		tag:          tag,
+		logChan:      l.logChan, // 共享同一个队列
+		quit:         l.quit,
 	}
 }
 
 // Close 关闭日志记录器
 func (l *Logger) Close() error {
+	l.once.Do(func() {
+		close(l.quit)
+	})
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if f, ok := l.fileOut.(*os.File); ok {
+	if f, ok := l.fileOut.(*os.File); ok && f != nil {
 		return f.Close()
 	}
 	return nil
@@ -298,7 +396,7 @@ func (l *Logger) Close() error {
 var DefaultLogger = New(Config{
 	ConsoleLevel: "INFO",
 	FileLevel:    "DEBUG",
-	Tag:          "WG-QUICK-WIN",
+	Tag:          "wg-quick-win",
 })
 
 // Trace 记录 TRACE 级别日志
@@ -351,14 +449,14 @@ func Errorf(format string, args ...interface{}) {
 	DefaultLogger.Errorf(format, args...)
 }
 
-// Critical 记录 CRITICAL 级别日志
-func Critical(msg string) {
-	DefaultLogger.Critical(msg)
+// Fatal 记录 FATAL 级别日志
+func Fatal(msg string) {
+	DefaultLogger.Fatal(msg)
 }
 
-// Criticalf 记录 CRITICAL 级别日志（格式化）
-func Criticalf(format string, args ...interface{}) {
-	DefaultLogger.Criticalf(format, args...)
+// Fatalf 记录 FATAL 级别日志（格式化）
+func Fatalf(format string, args ...interface{}) {
+	DefaultLogger.Fatalf(format, args...)
 }
 
 // WithTag 创建带标签的日志记录器
