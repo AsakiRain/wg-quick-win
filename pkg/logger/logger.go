@@ -83,6 +83,7 @@ type Logger struct {
 
 	logChan chan *logEntry
 	quit    chan struct{}
+	done    chan struct{} // 信号：goroutine 已退出
 	once    sync.Once
 }
 
@@ -103,8 +104,7 @@ const (
 
 // New 创建新的日志记录器
 func New(cfg Config) *Logger {
-	// 设置默认值
-	maxFiles := defaultMaxFiles // 默认开启，保留 5 个
+	maxFiles := defaultMaxFiles
 	if cfg.Rotate != nil {
 		maxFiles = *cfg.Rotate
 	}
@@ -119,9 +119,9 @@ func New(cfg Config) *Logger {
 		tag:          cfg.Tag,
 		logChan:      make(chan *logEntry, 4096),
 		quit:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 
-	// 如果配置了日志文件，创建文件输出
 	if cfg.LogFile != "" {
 		dir := filepath.Dir(cfg.LogFile)
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -140,20 +140,18 @@ func New(cfg Config) *Logger {
 		}
 	}
 
-	// 启动后台处理 goroutine
 	go logger.processQueue()
-
 	return logger
 }
 
 // processQueue 后台循环处理日志队列
 func (l *Logger) processQueue() {
+	defer close(l.done)
 	for {
 		select {
 		case entry := <-l.logChan:
 			l.writeEntry(entry)
 		case <-l.quit:
-			// 退出前清空队列
 			for {
 				select {
 				case entry := <-l.logChan:
@@ -169,40 +167,40 @@ func (l *Logger) processQueue() {
 // writeEntry 实际执行写入操作（带文件错误处理）
 func (l *Logger) writeEntry(entry *logEntry) {
 	l.mu.RLock()
-	// 使用 entry 中携带的 tag（来自 log() 方法中设置的 logger.tag）
 	effectiveTag := entry.tag
 	if effectiveTag == "" {
 		effectiveTag = l.tag
 	}
+	consoleLevel := l.consoleLevel
+	fileLevel := l.fileLevel
+	fileOut := l.fileOut
 	l.mu.RUnlock()
 
 	formattedMsg := l.formatMessage(entry.level, effectiveTag, entry.msg, entry.file, entry.line)
 
-	// 输出到控制台
-	if entry.level >= l.consoleLevel {
+	if entry.level >= consoleLevel {
 		fmt.Fprintln(l.consoleOut, formattedMsg)
 	}
 
-	// 输出到文件（带错误处理和 fallback）
-	if l.fileOut != nil && entry.level >= l.fileLevel {
-		if _, err := fmt.Fprintln(l.fileOut, formattedMsg); err != nil {
-			// 文件写入失败，fallback 到 stderr
-			fmt.Fprintf(os.Stderr, "日志文件写入失败，回退到 stderr: %v\n", err)
-			fmt.Fprintln(os.Stderr, formattedMsg)
-
-			// 如果文件句柄是 *os.File，尝试重新打开（处理临时权限/空间问题）
-			if f, ok := l.fileOut.(*os.File); ok {
-				// 关闭旧句柄
-				f.Close()
-				// 不再重试打开，避免无限循环，后续日志仅输出到 stderr
-				l.mu.RUnlock()
-				l.mu.Lock()
-				l.fileOut = nil
-				l.mu.Unlock()
-				l.mu.RLock()
-			}
-		}
+	if fileOut == nil || entry.level < fileLevel {
+		return
 	}
+
+	_, err := fmt.Fprintln(fileOut, formattedMsg)
+	if err == nil {
+		return
+	}
+
+	fmt.Fprintf(os.Stderr, "日志文件写入失败，回退到 stderr: %v\n", err)
+	fmt.Fprintln(os.Stderr, formattedMsg)
+
+	if _, ok := fileOut.(*os.File); !ok {
+		return
+	}
+
+	l.mu.Lock()
+	l.fileOut = nil
+	l.mu.Unlock()
 }
 
 // SetConsoleLevel 设置控制台日志级别
@@ -228,19 +226,15 @@ func (l *Logger) formatMessage(level LogLevel, tag string, message string, file 
 	if mainTag == "" {
 		mainTag = "MAIN"
 	}
-
-	logTag := mainTag
 	if tag != "" {
-		logTag = tag
+		mainTag = tag
 	}
 
 	shortFile := filepath.Base(file)
-
-	// 日志级别，左对齐填充 6 个字符（FATAL 5字符，TRACE 5字符）
 	levelStr := fmt.Sprintf("%-6s", level.String())
 
 	return fmt.Sprintf("[%s] [%s] %s| %s:%d: %s",
-		timestamp, logTag, levelStr, shortFile, line, message)
+		timestamp, mainTag, levelStr, shortFile, line, message)
 }
 
 // findCaller 查找真正的调用者位置
@@ -401,6 +395,7 @@ func (l *Logger) WithTag(tag string) *Logger {
 func (l *Logger) Close() error {
 	l.once.Do(func() {
 		close(l.quit)
+		<-l.done // 等待 goroutine 退出
 	})
 
 	l.mu.Lock()
@@ -507,10 +502,11 @@ func newRotateWriter(file *os.File, path string, maxSize int64, maxFiles int) *r
 		maxSize:  maxSize,
 		maxFiles: maxFiles,
 	}
-	// 获取当前文件大小
-	if info, err := file.Stat(); err == nil {
-		rw.currentSize = info.Size()
+	info, err := file.Stat()
+	if err != nil {
+		return rw
 	}
+	rw.currentSize = info.Size()
 	return rw
 }
 
@@ -519,11 +515,14 @@ func (rw *rotateWriter) Write(p []byte) (n int, err error) {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
 
-	// 检查是否需要轮转
-	if rw.currentSize+int64(len(p)) > rw.maxSize {
-		if err := rw.rotate(); err != nil {
-			return 0, err
-		}
+	if rw.currentSize+int64(len(p)) <= rw.maxSize {
+		n, err = rw.file.Write(p)
+		rw.currentSize += int64(n)
+		return n, err
+	}
+
+	if err := rw.rotate(); err != nil {
+		return 0, err
 	}
 
 	n, err = rw.file.Write(p)
@@ -535,10 +534,11 @@ func (rw *rotateWriter) Write(p []byte) (n int, err error) {
 func (rw *rotateWriter) Close() error {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
-	if rw.file != nil {
-		return rw.file.Close()
+
+	if rw.file == nil {
+		return nil
 	}
-	return nil
+	return rw.file.Close()
 }
 
 // rotate 执行日志轮转：将当前文件重命名为 .1，创建新文件
@@ -547,27 +547,25 @@ func (rw *rotateWriter) rotate() error {
 		rw.file.Close()
 	}
 
-	// 删除最老的备份文件（如果超过保留数量）
 	for i := rw.maxFiles; i >= 1; i-- {
 		oldPath := fmt.Sprintf("%s.%d", rw.path, i)
-		if _, err := os.Stat(oldPath); err == nil {
-			if i >= rw.maxFiles {
-				os.Remove(oldPath) // 删除超出保留数量的文件
-			} else {
-				// 重命名 .N -> .N+1
-				newPath := fmt.Sprintf("%s.%d", rw.path, i+1)
-				os.Rename(oldPath, newPath)
-			}
+		_, err := os.Stat(oldPath)
+		if err != nil {
+			continue
 		}
+		if i >= rw.maxFiles {
+			os.Remove(oldPath)
+			continue
+		}
+		newPath := fmt.Sprintf("%s.%d", rw.path, i+1)
+		os.Rename(oldPath, newPath)
 	}
 
-	// 重命名当前文件为 .1
 	rotatedPath := rw.path + ".1"
 	if err := os.Rename(rw.path, rotatedPath); err != nil {
 		return fmt.Errorf("轮转日志文件失败: %w", err)
 	}
 
-	// 创建新文件
 	newFile, err := os.OpenFile(rw.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("创建新日志文件失败: %w", err)
