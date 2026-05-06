@@ -52,11 +52,11 @@ func ParseLogLevel(s string) LogLevel {
 		return DebugLevel
 	case "INFO":
 		return InfoLevel
-	case "WARN", "WARNING":
+	case "WARN":
 		return WarnLevel
 	case "ERROR":
 		return ErrorLevel
-	case "FATAL", "CRITICAL":
+	case "FATAL":
 		return FatalLevel
 	default:
 		return InfoLevel
@@ -124,15 +124,11 @@ func New(cfg Config) *Logger {
 	}
 
 	if cfg.LogFile != "" {
-		dir := filepath.Dir(cfg.LogFile)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			panic(fmt.Sprintf("创建日志目录失败：%v", err))
-		}
-		file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		rw, err := newRotateWriter(cfg.LogFile, cfg.MaxSize, maxFiles)
 		if err != nil {
-			panic(fmt.Sprintf("打开日志文件失败：%v", err))
+			panic(fmt.Sprintf("创建日志写入器失败：%v", err))
 		}
-		logger.fileOut = newRotateWriter(file, cfg.LogFile, cfg.MaxSize, maxFiles)
+		logger.fileOut = rw
 	}
 
 	go logger.processQueue()
@@ -257,7 +253,7 @@ func findCaller() (string, int) {
 func (l *Logger) log(level LogLevel, tag string, msg string) {
 	file, line := findCaller()
 
-	// 如果 tag 为空，使用当前 logger 的 tag（支持 WithTag 子 logger）
+	// 如果 tag 为空，使用 logger 的默认 tag
 	if tag == "" {
 		l.mu.RLock()
 		tag = l.tag
@@ -366,42 +362,12 @@ var DefaultLogger = New(Config{
 	Tag:          "wg-quick-win",
 })
 
-// Tracef 记录 TRACE 级别日志（格式化）
-func Tracef(format string, args ...interface{}) {
-	DefaultLogger.Tracef(format, args...)
-}
-
-// Debugf 记录 DEBUG 级别日志（格式化）
-func Debugf(format string, args ...interface{}) {
-	DefaultLogger.Debugf(format, args...)
-}
-
-// Infof 记录 INFO 级别日志（格式化）
-func Infof(format string, args ...interface{}) {
-	DefaultLogger.Infof(format, args...)
-}
-
-// Warnf 记录 WARN 级别日志（格式化）
-func Warnf(format string, args ...interface{}) {
-	DefaultLogger.Warnf(format, args...)
-}
-
-// Errorf 记录 ERROR 级别日志（格式化）
-func Errorf(format string, args ...interface{}) {
-	DefaultLogger.Errorf(format, args...)
-}
-
-// Fatalf 记录 FATAL 级别日志（格式化）
-func Fatalf(format string, args ...interface{}) {
-	DefaultLogger.Fatalf(format, args...)
-}
-
 // WithTag 创建带标签的日志记录器
 func WithTag(tag string) *Logger {
 	return DefaultLogger.WithTag(tag)
 }
 
-// rotateWriter 包装 io.WriteCloser，实现基于大小的日志轮转
+// rotateWriter 负责日志文件的创建、写入、轮转和关闭
 type rotateWriter struct {
 	mu          sync.Mutex
 	file        *os.File
@@ -411,20 +377,31 @@ type rotateWriter struct {
 	maxFiles    int // 保留的备份文件数量
 }
 
-// newRotateWriter 创建新的 rotateWriter
-func newRotateWriter(file *os.File, path string, maxSize int64, maxFiles int) *rotateWriter {
+// newRotateWriter 创建新的 rotateWriter，负责打开日志文件
+func newRotateWriter(path string, maxSize int64, maxFiles int) (*rotateWriter, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("创建日志目录失败: %w", err)
+	}
+
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("打开日志文件失败: %w", err)
+	}
+
 	rw := &rotateWriter{
 		file:     file,
 		path:     path,
 		maxSize:  maxSize,
 		maxFiles: maxFiles,
 	}
+
 	info, err := file.Stat()
 	if err != nil {
-		return rw
+		return rw, nil
 	}
 	rw.currentSize = info.Size()
-	return rw
+	return rw, nil
 }
 
 // Write 写入数据，检查是否需要轮转

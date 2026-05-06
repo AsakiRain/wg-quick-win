@@ -71,14 +71,10 @@ func TestParseLogLevel(t *testing.T) {
 		{"INFO", InfoLevel},
 		{"warn", WarnLevel},
 		{"WARN", WarnLevel},
-		{"warning", WarnLevel},
-		{"WARNING", WarnLevel},
 		{"error", ErrorLevel},
 		{"ERROR", ErrorLevel},
 		{"fatal", FatalLevel},
 		{"FATAL", FatalLevel},
-		{"critical", FatalLevel},
-		{"CRITICAL", FatalLevel},
 		{"unknown", InfoLevel},
 		{"", InfoLevel},
 	}
@@ -419,8 +415,8 @@ func TestLoggerDefaultLogger(t *testing.T) {
 		DefaultLogger.fileOut = oldFile
 	}()
 
-	Infof("global info message")
-	Errorf("global %s message", "error")
+	DefaultLogger.Infof("global info message")
+	DefaultLogger.Errorf("global %s message", "error")
 
 	DefaultLogger.Flush()
 
