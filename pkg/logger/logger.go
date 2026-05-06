@@ -125,18 +125,16 @@ func New(cfg Config) *Logger {
 	if cfg.LogFile != "" {
 		dir := filepath.Dir(cfg.LogFile)
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			fmt.Fprintf(os.Stderr, "创建日志目录失败：%v\n", err)
+			panic(fmt.Sprintf("创建日志目录失败：%v", err))
+		}
+		file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			panic(fmt.Sprintf("打开日志文件失败：%v", err))
+		}
+		if maxFiles > 0 {
+			logger.fileOut = newRotateWriter(file, cfg.LogFile, cfg.MaxSize, maxFiles)
 		} else {
-			file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "打开日志文件失败：%v\n", err)
-			} else {
-				if maxFiles > 0 {
-					logger.fileOut = newRotateWriter(file, cfg.LogFile, cfg.MaxSize, maxFiles)
-				} else {
-					logger.fileOut = file
-				}
-			}
+			logger.fileOut = file
 		}
 	}
 
