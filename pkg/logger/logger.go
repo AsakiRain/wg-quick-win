@@ -132,11 +132,7 @@ func New(cfg Config) *Logger {
 		if err != nil {
 			panic(fmt.Sprintf("打开日志文件失败：%v", err))
 		}
-		if maxFiles > 0 {
-			logger.fileOut = newRotateWriter(file, cfg.LogFile, cfg.MaxSize, maxFiles)
-		} else {
-			logger.fileOut = file
-		}
+		logger.fileOut = newRotateWriter(file, cfg.LogFile, cfg.MaxSize, maxFiles)
 	}
 
 	go logger.processQueue()
@@ -190,11 +186,6 @@ func (l *Logger) writeEntry(entry *logEntry) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "日志文件写入失败，回退到 stderr: %v\n", err)
 			fmt.Fprintln(os.Stderr, formattedMsg)
-			if _, ok := l.fileOut.(*os.File); ok {
-				l.mu.Lock()
-				l.fileOut = nil
-				l.mu.Unlock()
-			}
 		}
 	}
 }
@@ -362,13 +353,8 @@ func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	switch w := l.fileOut.(type) {
-	case *os.File:
-		if w != nil {
-			return w.Close()
-		}
-	case *rotateWriter:
-		return w.Close()
+	if rw, ok := l.fileOut.(*rotateWriter); ok && rw != nil {
+		return rw.Close()
 	}
 	return nil
 }
@@ -447,6 +433,14 @@ func (rw *rotateWriter) Write(p []byte) (n int, err error) {
 	defer rw.mu.Unlock()
 
 	if rw.currentSize+int64(len(p)) <= rw.maxSize {
+		n, err = rw.file.Write(p)
+		rw.currentSize += int64(n)
+		return n, err
+	}
+
+	// maxFiles <= 0 时不执行轮转，直接写入（但会重置大小计数以避免重复触发）
+	if rw.maxFiles <= 0 {
+		rw.currentSize = 0
 		n, err = rw.file.Write(p)
 		rw.currentSize += int64(n)
 		return n, err
