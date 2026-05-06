@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // multiWriter 是一个简单的多路写入器，同时写入多个目标
@@ -504,4 +505,84 @@ func TestLoggerConcurrent(t *testing.T) {
 		fmt.Println(lines[i])
 	}
 	fmt.Printf("... 共 %d 行\n", len(lines))
+}
+
+// ptrInt 返回 int 指针的辅助函数
+func ptrInt(v int) *int {
+	return &v
+}
+
+// TestLoggerRotate 测试日志轮转功能
+func TestLoggerRotate(t *testing.T) {
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "rotate.log")
+
+	cfg := Config{
+		ConsoleLevel: "INFO",
+		FileLevel:    "DEBUG",
+		LogFile:      logFile,
+		Tag:          "ROTATE-TEST",
+		Rotate:       ptrInt(3), // 保留 3 个备份文件
+		MaxSize:      100,       // 设置较小的值以便测试轮转
+	}
+
+	logger := New(cfg)
+	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
+
+	// 写入足够多的日志触发轮转
+	for i := 0; i < 20; i++ {
+		logger.Infof("message %d - this is a longer log line to trigger rotation", i)
+	}
+
+	logger.Flush()
+	logger.Close()
+
+	// 等待后台 goroutine 退出
+	time.Sleep(100 * time.Millisecond)
+
+	// 检查轮转后的文件
+	rotatedFile := logFile + ".1"
+	if _, err := os.Stat(rotatedFile); os.IsNotExist(err) {
+		t.Error("Rotated log file should exist")
+	}
+
+	// 检查当前日志文件应该存在且较小
+	if _, err := os.Stat(logFile); os.IsNotExist(err) {
+		t.Error("Current log file should exist")
+	}
+
+	fmt.Println("=== TestLoggerRotate 轮转测试通过 ===")
+}
+
+// TestLoggerRotateDisabled 测试禁用日志轮转
+func TestLoggerRotateDisabled(t *testing.T) {
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "norotate.log")
+
+	cfg := Config{
+		ConsoleLevel: "INFO",
+		FileLevel:    "DEBUG",
+		LogFile:      logFile,
+		Tag:          "NOROTATE-TEST",
+		Rotate:       ptrInt(0), // 禁用轮转
+		MaxSize:      100,
+	}
+
+	logger := New(cfg)
+	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
+
+	for i := 0; i < 20; i++ {
+		logger.Infof("message %d - this is a longer log line", i)
+	}
+
+	logger.Flush()
+	logger.Close()
+
+	// 检查不应该有轮转文件
+	rotatedFile := logFile + ".1"
+	if _, err := os.Stat(rotatedFile); !os.IsNotExist(err) {
+		t.Error("Rotated log file should NOT exist when rotate is disabled")
+	}
+
+	fmt.Println("=== TestLoggerRotateDisabled 禁用轮转测试通过 ===")
 }

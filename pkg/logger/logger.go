@@ -92,10 +92,26 @@ type Config struct {
 	FileLevel    string `toml:"file_level"`
 	LogFile      string `toml:"log_file"`
 	Tag          string `toml:"tag"`
+	Rotate       *int   `toml:"rotate"`        // 日志轮转保留文件数量，nil 表示使用默认值 5，0 表示关闭，正数表示保留数量
+	MaxSize      int64  `toml:"max_size"`      // 单个日志文件最大字节数，默认 1MB
 }
+
+const (
+	defaultMaxSize  = 1 * 1024 * 1024 // 1MB
+	defaultMaxFiles = 5               // 默认保留 5 个备份文件
+)
 
 // New 创建新的日志记录器
 func New(cfg Config) *Logger {
+	// 设置默认值
+	maxFiles := defaultMaxFiles // 默认开启，保留 5 个
+	if cfg.Rotate != nil {
+		maxFiles = *cfg.Rotate
+	}
+	if cfg.MaxSize <= 0 {
+		cfg.MaxSize = defaultMaxSize
+	}
+
 	logger := &Logger{
 		consoleLevel: ParseLogLevel(cfg.ConsoleLevel),
 		fileLevel:    ParseLogLevel(cfg.FileLevel),
@@ -115,7 +131,11 @@ func New(cfg Config) *Logger {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "打开日志文件失败：%v\n", err)
 			} else {
-				logger.fileOut = file
+				if maxFiles > 0 {
+					logger.fileOut = newRotateWriter(file, cfg.LogFile, cfg.MaxSize, maxFiles)
+				} else {
+					logger.fileOut = file
+				}
 			}
 		}
 	}
@@ -386,8 +406,13 @@ func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if f, ok := l.fileOut.(*os.File); ok && f != nil {
-		return f.Close()
+	switch w := l.fileOut.(type) {
+	case *os.File:
+		if w != nil {
+			return w.Close()
+		}
+	case *rotateWriter:
+		return w.Close()
 	}
 	return nil
 }
@@ -462,4 +487,93 @@ func Fatalf(format string, args ...interface{}) {
 // WithTag 创建带标签的日志记录器
 func WithTag(tag string) *Logger {
 	return DefaultLogger.WithTag(tag)
+}
+
+// rotateWriter 包装 io.WriteCloser，实现基于大小的日志轮转
+type rotateWriter struct {
+	mu          sync.Mutex
+	file        *os.File
+	path        string
+	maxSize     int64
+	currentSize int64
+	maxFiles    int // 保留的备份文件数量
+}
+
+// newRotateWriter 创建新的 rotateWriter
+func newRotateWriter(file *os.File, path string, maxSize int64, maxFiles int) *rotateWriter {
+	rw := &rotateWriter{
+		file:     file,
+		path:     path,
+		maxSize:  maxSize,
+		maxFiles: maxFiles,
+	}
+	// 获取当前文件大小
+	if info, err := file.Stat(); err == nil {
+		rw.currentSize = info.Size()
+	}
+	return rw
+}
+
+// Write 写入数据，检查是否需要轮转
+func (rw *rotateWriter) Write(p []byte) (n int, err error) {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+
+	// 检查是否需要轮转
+	if rw.currentSize+int64(len(p)) > rw.maxSize {
+		if err := rw.rotate(); err != nil {
+			return 0, err
+		}
+	}
+
+	n, err = rw.file.Write(p)
+	rw.currentSize += int64(n)
+	return n, err
+}
+
+// Close 关闭底层文件
+func (rw *rotateWriter) Close() error {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if rw.file != nil {
+		return rw.file.Close()
+	}
+	return nil
+}
+
+// rotate 执行日志轮转：将当前文件重命名为 .1，创建新文件
+func (rw *rotateWriter) rotate() error {
+	if rw.file != nil {
+		rw.file.Close()
+	}
+
+	// 删除最老的备份文件（如果超过保留数量）
+	for i := rw.maxFiles; i >= 1; i-- {
+		oldPath := fmt.Sprintf("%s.%d", rw.path, i)
+		if _, err := os.Stat(oldPath); err == nil {
+			if i >= rw.maxFiles {
+				os.Remove(oldPath) // 删除超出保留数量的文件
+			} else {
+				// 重命名 .N -> .N+1
+				newPath := fmt.Sprintf("%s.%d", rw.path, i+1)
+				os.Rename(oldPath, newPath)
+			}
+		}
+	}
+
+	// 重命名当前文件为 .1
+	rotatedPath := rw.path + ".1"
+	if err := os.Rename(rw.path, rotatedPath); err != nil {
+		return fmt.Errorf("轮转日志文件失败: %w", err)
+	}
+
+	// 创建新文件
+	newFile, err := os.OpenFile(rw.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("创建新日志文件失败: %w", err)
+	}
+
+	rw.file = newFile
+	rw.currentSize = 0
+	return nil
 }
