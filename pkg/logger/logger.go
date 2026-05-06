@@ -70,6 +70,7 @@ type logEntry struct {
 	msg   string
 	file  string
 	line  int
+	done  chan struct{} // 可选：消费者处理完后关闭此 channel，用于 Flush 同步等待
 }
 
 // Logger 日志记录器（异步队列模式）
@@ -93,8 +94,8 @@ type Config struct {
 	FileLevel    string `toml:"file_level"`
 	LogFile      string `toml:"log_file"`
 	Tag          string `toml:"tag"`
-	Rotate       *int   `toml:"rotate"`        // 日志轮转保留文件数量，nil 表示使用默认值 5，0 表示关闭，正数表示保留数量
-	MaxSize      int64  `toml:"max_size"`      // 单个日志文件最大字节数，默认 1MB
+	Rotate       *int   `toml:"rotate"`   // 日志轮转保留文件数量，nil 表示使用默认值 5，0 表示关闭，正数表示保留数量
+	MaxSize      int64  `toml:"max_size"` // 单个日志文件最大字节数，默认 1MB
 }
 
 const (
@@ -149,11 +150,17 @@ func (l *Logger) processQueue() {
 		select {
 		case entry := <-l.logChan:
 			l.writeEntry(entry)
+			if entry.done != nil {
+				close(entry.done)
+			}
 		case <-l.quit:
 			for {
 				select {
 				case entry := <-l.logChan:
 					l.writeEntry(entry)
+					if entry.done != nil {
+						close(entry.done)
+					}
 				default:
 					return
 				}
@@ -165,40 +172,31 @@ func (l *Logger) processQueue() {
 // writeEntry 实际执行写入操作（带文件错误处理）
 func (l *Logger) writeEntry(entry *logEntry) {
 	l.mu.RLock()
+
 	effectiveTag := entry.tag
 	if effectiveTag == "" {
 		effectiveTag = l.tag
 	}
-	consoleLevel := l.consoleLevel
-	fileLevel := l.fileLevel
-	fileOut := l.fileOut
 	l.mu.RUnlock()
 
 	formattedMsg := l.formatMessage(entry.level, effectiveTag, entry.msg, entry.file, entry.line)
 
-	if entry.level >= consoleLevel {
+	if entry.level >= l.consoleLevel {
 		fmt.Fprintln(l.consoleOut, formattedMsg)
 	}
 
-	if fileOut == nil || entry.level < fileLevel {
-		return
+	if l.fileOut != nil && entry.level >= l.fileLevel {
+		_, err := fmt.Fprintln(l.fileOut, formattedMsg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "日志文件写入失败，回退到 stderr: %v\n", err)
+			fmt.Fprintln(os.Stderr, formattedMsg)
+			if _, ok := l.fileOut.(*os.File); ok {
+				l.mu.Lock()
+				l.fileOut = nil
+				l.mu.Unlock()
+			}
+		}
 	}
-
-	_, err := fmt.Fprintln(fileOut, formattedMsg)
-	if err == nil {
-		return
-	}
-
-	fmt.Fprintf(os.Stderr, "日志文件写入失败，回退到 stderr: %v\n", err)
-	fmt.Fprintln(os.Stderr, formattedMsg)
-
-	if _, ok := fileOut.(*os.File); !ok {
-		return
-	}
-
-	l.mu.Lock()
-	l.fileOut = nil
-	l.mu.Unlock()
 }
 
 // SetConsoleLevel 设置控制台日志级别
@@ -295,7 +293,7 @@ func (l *Logger) log(level LogLevel, tag string, msg string) {
 // Flush 刷新日志队列（等待所有待处理日志写入完成）
 // 主要用于测试和优雅关闭
 func (l *Logger) Flush() {
-	// 发送一个哨兵条目并等待其处理完成
+	// 发送一个带 done channel 的哨兵条目，阻塞等待消费者处理完成
 	done := make(chan struct{})
 	l.logChan <- &logEntry{
 		level: TraceLevel,
@@ -303,19 +301,9 @@ func (l *Logger) Flush() {
 		msg:   "",
 		file:  "",
 		line:  0,
+		done:  done,
 	}
-	// 由于是阻塞写入，当这个条目被 processQueue 处理时，队列已空
-	// 但为了更可靠，我们短暂等待
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		close(done)
-	}()
 	<-done
-}
-
-// Trace 记录 TRACE 级别日志
-func (l *Logger) Trace(msg string) {
-	l.log(TraceLevel, "", msg)
 }
 
 // Tracef 记录 TRACE 级别日志（格式化）
@@ -323,19 +311,9 @@ func (l *Logger) Tracef(format string, args ...interface{}) {
 	l.log(TraceLevel, "", fmt.Sprintf(format, args...))
 }
 
-// Debug 记录 DEBUG 级别日志
-func (l *Logger) Debug(msg string) {
-	l.log(DebugLevel, "", msg)
-}
-
 // Debugf 记录 DEBUG 级别日志（格式化）
 func (l *Logger) Debugf(format string, args ...interface{}) {
 	l.log(DebugLevel, "", fmt.Sprintf(format, args...))
-}
-
-// Info 记录 INFO 级别日志
-func (l *Logger) Info(msg string) {
-	l.log(InfoLevel, "", msg)
 }
 
 // Infof 记录 INFO 级别日志（格式化）
@@ -343,29 +321,14 @@ func (l *Logger) Infof(format string, args ...interface{}) {
 	l.log(InfoLevel, "", fmt.Sprintf(format, args...))
 }
 
-// Warn 记录 WARN 级别日志
-func (l *Logger) Warn(msg string) {
-	l.log(WarnLevel, "", msg)
-}
-
 // Warnf 记录 WARN 级别日志（格式化）
 func (l *Logger) Warnf(format string, args ...interface{}) {
 	l.log(WarnLevel, "", fmt.Sprintf(format, args...))
 }
 
-// Error 记录 ERROR 级别日志
-func (l *Logger) Error(msg string) {
-	l.log(ErrorLevel, "", msg)
-}
-
 // Errorf 记录 ERROR 级别日志（格式化）
 func (l *Logger) Errorf(format string, args ...interface{}) {
 	l.log(ErrorLevel, "", fmt.Sprintf(format, args...))
-}
-
-// Fatal 记录 FATAL 级别日志
-func (l *Logger) Fatal(msg string) {
-	l.log(FatalLevel, "", msg)
 }
 
 // Fatalf 记录 FATAL 级别日志（格式化）
@@ -417,19 +380,9 @@ var DefaultLogger = New(Config{
 	Tag:          "wg-quick-win",
 })
 
-// Trace 记录 TRACE 级别日志
-func Trace(msg string) {
-	DefaultLogger.Trace(msg)
-}
-
 // Tracef 记录 TRACE 级别日志（格式化）
 func Tracef(format string, args ...interface{}) {
 	DefaultLogger.Tracef(format, args...)
-}
-
-// Debug 记录 DEBUG 级别日志
-func Debug(msg string) {
-	DefaultLogger.Debug(msg)
 }
 
 // Debugf 记录 DEBUG 级别日志（格式化）
@@ -437,19 +390,9 @@ func Debugf(format string, args ...interface{}) {
 	DefaultLogger.Debugf(format, args...)
 }
 
-// Info 记录 INFO 级别日志
-func Info(msg string) {
-	DefaultLogger.Info(msg)
-}
-
 // Infof 记录 INFO 级别日志（格式化）
 func Infof(format string, args ...interface{}) {
 	DefaultLogger.Infof(format, args...)
-}
-
-// Warn 记录 WARN 级别日志
-func Warn(msg string) {
-	DefaultLogger.Warn(msg)
 }
 
 // Warnf 记录 WARN 级别日志（格式化）
@@ -457,19 +400,9 @@ func Warnf(format string, args ...interface{}) {
 	DefaultLogger.Warnf(format, args...)
 }
 
-// Error 记录 ERROR 级别日志
-func Error(msg string) {
-	DefaultLogger.Error(msg)
-}
-
 // Errorf 记录 ERROR 级别日志（格式化）
 func Errorf(format string, args ...interface{}) {
 	DefaultLogger.Errorf(format, args...)
-}
-
-// Fatal 记录 FATAL 级别日志
-func Fatal(msg string) {
-	DefaultLogger.Fatal(msg)
 }
 
 // Fatalf 记录 FATAL 级别日志（格式化）

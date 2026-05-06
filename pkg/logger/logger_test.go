@@ -106,12 +106,12 @@ func TestLoggerBasic(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
 	logger.fileOut = &buf
 
-	logger.Trace("trace message")
-	logger.Debug("debug message")
-	logger.Info("info message")
-	logger.Warn("warn message")
-	logger.Error("error message")
-	logger.Fatal("fatal message")
+	logger.Tracef("trace message")
+	logger.Debugf("debug message")
+	logger.Infof("info message")
+	logger.Warnf("warn message")
+	logger.Errorf("error message")
+	logger.Fatalf("fatal message")
 
 	// 等待异步队列处理完成
 	logger.Flush()
@@ -154,7 +154,7 @@ func TestLoggerFormat(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
 	logger.fileOut = &buf
 
-	logger.Info("test message")
+	logger.Infof("test message")
 	logger.Flush()
 
 	output := buf.String()
@@ -221,13 +221,13 @@ func TestLoggerWithTag(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
 	logger.fileOut = &buf
 
-	logger.Info("main message")
+	logger.Infof("main message")
 
 	ddnsLogger := logger.WithTag("DDNS")
-	ddnsLogger.Info("DDNS started")
+	ddnsLogger.Infof("DDNS started")
 
 	uapiLogger := logger.WithTag("UAPI")
-	uapiLogger.Debug("UAPI connected")
+	uapiLogger.Debugf("UAPI connected")
 
 	logger.Flush()
 
@@ -260,12 +260,12 @@ func TestLoggerLevelFilter(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &consoleBuf)
 	logger.fileOut = &fileBuf
 
-	logger.Trace("trace should be filtered")
-	logger.Debug("debug should be filtered")
-	logger.Info("info should be filtered")
-	logger.Warn("warn should pass")
-	logger.Error("error should pass")
-	logger.Fatal("fatal should pass")
+	logger.Tracef("trace should be filtered")
+	logger.Debugf("debug should be filtered")
+	logger.Infof("info should be filtered")
+	logger.Warnf("warn should pass")
+	logger.Errorf("error should pass")
+	logger.Fatalf("fatal should pass")
 
 	logger.Flush()
 
@@ -327,7 +327,7 @@ func TestLoggerSetLevel(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &consoleBuf)
 	logger.fileOut = &fileBuf
 
-	logger.Info("before level change")
+	logger.Infof("before level change")
 	logger.Flush()
 	if strings.Contains(consoleBuf.String(), "before level change") {
 		t.Error("INFO should be filtered at ERROR consoleLevel")
@@ -340,7 +340,7 @@ func TestLoggerSetLevel(t *testing.T) {
 	consoleBuf.Reset()
 	fileBuf.Reset()
 
-	logger.Info("after console level change")
+	logger.Infof("after console level change")
 	logger.Flush()
 	if !strings.Contains(consoleBuf.String(), "after console level change") {
 		t.Error("INFO should pass after console level change")
@@ -353,7 +353,7 @@ func TestLoggerSetLevel(t *testing.T) {
 	consoleBuf.Reset()
 	fileBuf.Reset()
 
-	logger.Info("after both levels changed")
+	logger.Infof("after both levels changed")
 	logger.Flush()
 	if !strings.Contains(consoleBuf.String(), "after both levels changed") {
 		t.Error("INFO should pass after both levels changed")
@@ -380,9 +380,9 @@ func TestLoggerFileOutput(t *testing.T) {
 	logger := New(cfg)
 	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
 
-	logger.Debug("debug to file only")
-	logger.Info("info to both")
-	logger.Error("error to both")
+	logger.Debugf("debug to file only")
+	logger.Infof("info to both")
+	logger.Errorf("error to both")
 
 	logger.Flush()
 	logger.Close()
@@ -419,7 +419,7 @@ func TestLoggerDefaultLogger(t *testing.T) {
 		DefaultLogger.fileOut = oldFile
 	}()
 
-	Info("global info message")
+	Infof("global info message")
 	Errorf("global %s message", "error")
 
 	DefaultLogger.Flush()
@@ -452,7 +452,7 @@ func TestLoggerCallerLocation(t *testing.T) {
 	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
 	logger.fileOut = &buf
 
-	logger.Info("test caller location")
+	logger.Infof("test caller location")
 	logger.Flush()
 
 	output := buf.String()
