@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// ============================================================================
+// 类型定义
+// ============================================================================
+
 // LogLevel 日志级别
 type LogLevel int
 
@@ -22,6 +26,90 @@ const (
 	ErrorLevel
 	FatalLevel
 )
+
+// logEntry 表示队列中的一个日志条目
+type logEntry struct {
+	level LogLevel
+	tag   string // 条目创建时的 tag（来自 WithTag 或空）
+	msg   string
+	file  string
+	line  int
+	done  chan struct{} // 可选：消费者处理完后关闭此 channel，用于 Flush 同步等待
+}
+
+// Logger 日志记录器（异步队列模式）
+type Logger struct {
+	mu           sync.RWMutex
+	consoleLevel LogLevel
+	fileLevel    LogLevel
+	consoleOut   io.Writer
+	fileOut      io.Writer
+	tag          string
+
+	logChan chan *logEntry
+	quit    chan struct{}
+	done    chan struct{} // 信号：goroutine 已退出
+	once    sync.Once
+}
+
+// Config 日志配置
+type Config struct {
+	ConsoleLevel string `toml:"console_level"`
+	FileLevel    string `toml:"file_level"`
+	LogFile      string `toml:"log_file"`
+	Tag          string `toml:"tag"`
+	Rotate       *int   `toml:"rotate"`   // 日志轮转保留文件数量，nil 表示使用默认值 5，0 表示关闭，正数表示保留数量
+	MaxSize      int64  `toml:"max_size"` // 单个日志文件最大字节数，默认 1MB
+}
+
+// ============================================================================
+// 常量
+// ============================================================================
+
+const (
+	// 日志轮转默认值
+	defaultMaxSize  int64 = 1 * 1024 * 1024 // 1MB
+	defaultMaxFiles       = 5               // 默认保留 5 个备份文件
+
+	// 内部标记
+	flushTag = "__FLUSH__" // Flush 哨兵标记
+)
+
+// LoggerConfig 日志记录器配置参数（对外暴露，避免包命名冲突）
+var LoggerConfig = struct {
+	// ChanSize 日志队列默认容量
+	ChanSize int
+
+	// CallerSkipStart findCaller 起始跳过帧数
+	CallerSkipStart int
+
+	// CallerSkipLimit findCaller 最大搜索帧数
+	CallerSkipLimit int
+
+	// DefaultTag 默认日志 tag
+	DefaultTag string
+
+	// DirPerm 目录创建权限
+	DirPerm os.FileMode
+
+	// FilePerm 文件创建权限
+	FilePerm os.FileMode
+
+	// LevelWidth 日志级别字符串宽度
+	LevelWidth int
+}{
+	ChanSize:        4096,
+	CallerSkipStart: 2,
+	CallerSkipLimit: 15,
+	DefaultTag:      "MAIN",
+	DirPerm:         0755,
+	FilePerm:        0644,
+	LevelWidth:      6,
+}
+
+// ============================================================================
+// 日志级别相关函数
+// ============================================================================
 
 // String 返回日志级别的字符串表示
 func (l LogLevel) String() string {
@@ -63,54 +151,19 @@ func ParseLogLevel(s string) LogLevel {
 	}
 }
 
-// logEntry 表示队列中的一个日志条目
-type logEntry struct {
-	level LogLevel
-	tag   string // 条目创建时的 tag（来自 WithTag 或空）
-	msg   string
-	file  string
-	line  int
-	done  chan struct{} // 可选：消费者处理完后关闭此 channel，用于 Flush 同步等待
-}
-
-// Logger 日志记录器（异步队列模式）
-type Logger struct {
-	mu           sync.RWMutex
-	consoleLevel LogLevel
-	fileLevel    LogLevel
-	consoleOut   io.Writer
-	fileOut      io.Writer
-	tag          string
-
-	logChan chan *logEntry
-	quit    chan struct{}
-	done    chan struct{} // 信号：goroutine 已退出
-	once    sync.Once
-}
-
-// Config 日志配置
-type Config struct {
-	ConsoleLevel string `toml:"console_level"`
-	FileLevel    string `toml:"file_level"`
-	LogFile      string `toml:"log_file"`
-	Tag          string `toml:"tag"`
-	Rotate       *int   `toml:"rotate"`   // 日志轮转保留文件数量，nil 表示使用默认值 5，0 表示关闭，正数表示保留数量
-	MaxSize      int64  `toml:"max_size"` // 单个日志文件最大字节数，默认 1MB
-}
-
-const (
-	defaultMaxSize  = 1 * 1024 * 1024 // 1MB
-	defaultMaxFiles = 5               // 默认保留 5 个备份文件
-)
+// ============================================================================
+// 构造函数
+// ============================================================================
 
 // New 创建新的日志记录器
 func New(cfg Config) *Logger {
 	maxFiles := defaultMaxFiles
+	maxSize := defaultMaxSize
 	if cfg.Rotate != nil {
 		maxFiles = *cfg.Rotate
 	}
-	if cfg.MaxSize <= 0 {
-		cfg.MaxSize = defaultMaxSize
+	if cfg.MaxSize > 0 {
+		maxSize = cfg.MaxSize
 	}
 
 	logger := &Logger{
@@ -118,13 +171,13 @@ func New(cfg Config) *Logger {
 		fileLevel:    ParseLogLevel(cfg.FileLevel),
 		consoleOut:   os.Stdout,
 		tag:          cfg.Tag,
-		logChan:      make(chan *logEntry, 4096),
+		logChan:      make(chan *logEntry, LoggerConfig.ChanSize),
 		quit:         make(chan struct{}),
 		done:         make(chan struct{}),
 	}
 
 	if cfg.LogFile != "" {
-		rw, err := newRotateWriter(cfg.LogFile, cfg.MaxSize, maxFiles)
+		rw, err := newRotateWriter(cfg.LogFile, maxSize, maxFiles)
 		if err != nil {
 			panic(fmt.Sprintf("创建日志写入器失败：%v", err))
 		}
@@ -134,6 +187,10 @@ func New(cfg Config) *Logger {
 	go logger.processQueue()
 	return logger
 }
+
+// ============================================================================
+// 内部日志方法
+// ============================================================================
 
 // processQueue 后台循环处理日志队列
 func (l *Logger) processQueue() {
@@ -163,15 +220,16 @@ func (l *Logger) processQueue() {
 
 // writeEntry 实际执行写入操作（带文件错误处理）
 func (l *Logger) writeEntry(entry *logEntry) {
-	l.mu.RLock()
-
-	effectiveTag := entry.tag
-	if effectiveTag == "" {
-		effectiveTag = l.tag
+	// 处理 tag 默认值
+	tag := entry.tag
+	if tag == "" {
+		tag = LoggerConfig.DefaultTag
 	}
-	l.mu.RUnlock()
 
-	formattedMsg := l.formatMessage(entry.level, effectiveTag, entry.msg, entry.file, entry.line)
+	formattedMsg := l.formatMessage(entry.level, tag, entry.msg, entry.file, entry.line)
+
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 
 	if entry.level >= l.consoleLevel {
 		fmt.Fprintln(l.consoleOut, formattedMsg)
@@ -184,69 +242,6 @@ func (l *Logger) writeEntry(entry *logEntry) {
 			fmt.Fprintln(os.Stderr, formattedMsg)
 		}
 	}
-}
-
-// SetConsoleLevel 设置控制台日志级别
-func (l *Logger) SetConsoleLevel(level LogLevel) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.consoleLevel = level
-}
-
-// SetFileLevel 设置文件日志级别
-func (l *Logger) SetFileLevel(level LogLevel) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.fileLevel = level
-}
-
-// formatMessage 格式化日志消息
-// 格式：[2026-04-19 11:17:46] [TAG] FATAL  | file.go:123: test message
-func (l *Logger) formatMessage(level LogLevel, tag string, message string, file string, line int) string {
-	timestamp := time.Now().Format("2006-01-02 15:04:05")
-
-	mainTag := l.tag
-	if mainTag == "" {
-		mainTag = "MAIN"
-	}
-	if tag != "" {
-		mainTag = tag
-	}
-
-	shortFile := filepath.Base(file)
-	levelStr := fmt.Sprintf("%-6s", level.String())
-
-	return fmt.Sprintf("[%s] [%s] %s| %s:%d: %s",
-		timestamp, mainTag, levelStr, shortFile, line, message)
-}
-
-// findCaller 查找真正的调用者位置
-func findCaller() (string, int) {
-	for i := 2; i < 15; i++ {
-		pc, file, line, ok := runtime.Caller(i)
-		if !ok {
-			break
-		}
-
-		fn := runtime.FuncForPC(pc)
-		if fn == nil {
-			continue
-		}
-
-		fnName := fn.Name()
-
-		if strings.Contains(fnName, "/logger.") || strings.HasSuffix(fnName, ".logger") {
-			continue
-		}
-
-		if strings.HasSuffix(file, "logger.go") {
-			continue
-		}
-
-		return file, line
-	}
-
-	return "unknown", 0
 }
 
 // log 内部日志方法（推入异步队列）
@@ -277,21 +272,49 @@ func (l *Logger) log(level LogLevel, tag string, msg string) {
 	}
 }
 
-// Flush 刷新日志队列（等待所有待处理日志写入完成）
-// 主要用于测试和优雅关闭
-func (l *Logger) Flush() {
-	// 发送一个带 done channel 的哨兵条目，阻塞等待消费者处理完成
-	done := make(chan struct{})
-	l.logChan <- &logEntry{
-		level: TraceLevel,
-		tag:   "__FLUSH__",
-		msg:   "",
-		file:  "",
-		line:  0,
-		done:  done,
-	}
-	<-done
+// formatMessage 格式化日志消息（纯函数，调用方需保证 tag 非空）
+// 格式：[2026-04-19 11:17:46] [TAG] FATAL  | file.go:123: test message
+func (l *Logger) formatMessage(level LogLevel, tag string, message string, file string, line int) string {
+	timestamp := time.Now().Format("2006-01-02 15:04:05")
+	shortFile := filepath.Base(file)
+	levelStr := fmt.Sprintf("%-*s", LoggerConfig.LevelWidth, level.String())
+
+	return fmt.Sprintf("[%s] [%s] %s| %s:%d: %s",
+		timestamp, tag, levelStr, shortFile, line, message)
 }
+
+// findCaller 查找真正的调用者位置
+func findCaller() (string, int) {
+	for i := LoggerConfig.CallerSkipStart; i < LoggerConfig.CallerSkipLimit; i++ {
+		pc, file, line, ok := runtime.Caller(i)
+		if !ok {
+			break
+		}
+
+		fn := runtime.FuncForPC(pc)
+		if fn == nil {
+			continue
+		}
+
+		fnName := fn.Name()
+
+		if strings.Contains(fnName, "/logger.") || strings.HasSuffix(fnName, ".logger") {
+			continue
+		}
+
+		if strings.HasSuffix(file, "logger.go") {
+			continue
+		}
+
+		return file, line
+	}
+
+	return "unknown", 0
+}
+
+// ============================================================================
+// 公共日志方法
+// ============================================================================
 
 // Tracef 记录 TRACE 级别日志（格式化）
 func (l *Logger) Tracef(format string, args ...interface{}) {
@@ -323,6 +346,28 @@ func (l *Logger) Fatalf(format string, args ...interface{}) {
 	l.log(FatalLevel, "", fmt.Sprintf(format, args...))
 }
 
+// ============================================================================
+// 配置方法
+// ============================================================================
+
+// SetConsoleLevel 设置控制台日志级别
+func (l *Logger) SetConsoleLevel(level LogLevel) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.consoleLevel = level
+}
+
+// SetFileLevel 设置文件日志级别
+func (l *Logger) SetFileLevel(level LogLevel) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.fileLevel = level
+}
+
+// ============================================================================
+// WithTag
+// ============================================================================
+
 // WithTag 创建带标签的日志记录器
 func (l *Logger) WithTag(tag string) *Logger {
 	l.mu.RLock()
@@ -338,6 +383,30 @@ func (l *Logger) WithTag(tag string) *Logger {
 		quit:         l.quit,
 	}
 }
+
+// ============================================================================
+// Flush
+// ============================================================================
+
+// Flush 刷新日志队列（等待所有待处理日志写入完成）
+// 主要用于测试和优雅关闭
+func (l *Logger) Flush() {
+	// 发送一个带 done channel 的哨兵条目，阻塞等待消费者处理完成
+	done := make(chan struct{})
+	l.logChan <- &logEntry{
+		level: TraceLevel,
+		tag:   flushTag,
+		msg:   "",
+		file:  "",
+		line:  0,
+		done:  done,
+	}
+	<-done
+}
+
+// ============================================================================
+// Close
+// ============================================================================
 
 // Close 关闭日志记录器
 func (l *Logger) Close() error {
@@ -355,6 +424,10 @@ func (l *Logger) Close() error {
 	return nil
 }
 
+// ============================================================================
+// DefaultLogger 和包级别便捷函数
+// ============================================================================
+
 // DefaultLogger 默认日志记录器
 var DefaultLogger = New(Config{
 	ConsoleLevel: "INFO",
@@ -366,6 +439,10 @@ var DefaultLogger = New(Config{
 func WithTag(tag string) *Logger {
 	return DefaultLogger.WithTag(tag)
 }
+
+// ============================================================================
+// rotateWriter - 日志轮转写入器
+// ============================================================================
 
 // rotateWriter 负责日志文件的创建、写入、轮转和关闭
 type rotateWriter struct {
@@ -380,11 +457,11 @@ type rotateWriter struct {
 // newRotateWriter 创建新的 rotateWriter，负责打开日志文件
 func newRotateWriter(path string, maxSize int64, maxFiles int) (*rotateWriter, error) {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, LoggerConfig.DirPerm); err != nil {
 		return nil, fmt.Errorf("创建日志目录失败: %w", err)
 	}
 
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, LoggerConfig.FilePerm)
 	if err != nil {
 		return nil, fmt.Errorf("打开日志文件失败: %w", err)
 	}
@@ -468,7 +545,7 @@ func (rw *rotateWriter) rotate() error {
 		return fmt.Errorf("轮转日志文件失败: %w", err)
 	}
 
-	newFile, err := os.OpenFile(rw.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	newFile, err := os.OpenFile(rw.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, LoggerConfig.FilePerm)
 	if err != nil {
 		return fmt.Errorf("创建新日志文件失败: %w", err)
 	}
