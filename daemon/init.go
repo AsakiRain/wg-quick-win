@@ -37,7 +37,7 @@ func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, er
 		ConsoleLevel: cfg.Log.ConsoleLevel,
 		FileLevel:    cfg.Log.FileLevel,
 		LogFile:      cfg.Log.File,
-		Tag:          "WG-QUICK-WIN",
+		DefaultTag:   "wg-quick-win",
 	}
 
 	if logCfg.ConsoleLevel == "" {
@@ -59,7 +59,7 @@ func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, er
 
 	resCfg := resolver.ResolverConfig{
 		DefaultResolver: cfg.EnhancedDNS.DefaultResolver,
-		System: resolver.SystemConfig{},
+		System:          resolver.SystemConfig{},
 		SOCKS5: resolver.SOCKS5Config{
 			Enabled: cfg.EnhancedDNS.SOCKS5.Enabled,
 			Address: cfg.EnhancedDNS.SOCKS5.Address,

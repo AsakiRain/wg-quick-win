@@ -1,584 +1,277 @@
 package logger
 
 import (
-	"bytes"
-	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
-// multiWriter 是一个简单的多路写入器，同时写入多个目标
-type multiWriter struct {
-	writers []io.Writer
-	mu      sync.Mutex
-}
-
-func newMultiWriter(writers ...io.Writer) *multiWriter {
-	return &multiWriter{writers: writers}
-}
-
-func (m *multiWriter) Write(p []byte) (n int, err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, w := range m.writers {
-		if n, err := w.Write(p); err != nil {
-			return n, err
-		}
-	}
-	return len(p), nil
-}
-
-// TestLogLevel 测试日志级别
-func TestLogLevel(t *testing.T) {
-	tests := []struct {
-		level  LogLevel
-		expect string
-	}{
-		{TraceLevel, "TRACE"},
-		{DebugLevel, "DEBUG"},
-		{InfoLevel, "INFO"},
-		{WarnLevel, "WARN"},
-		{ErrorLevel, "ERROR"},
-		{FatalLevel, "FATAL"},
-		{LogLevel(999), "UNKNOWN"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expect, func(t *testing.T) {
-			if got := tt.level.String(); got != tt.expect {
-				t.Errorf("String() = %v, want %v", got, tt.expect)
-			}
-		})
-	}
-}
-
-// TestParseLogLevel 测试日志级别解析
-func TestParseLogLevel(t *testing.T) {
-	tests := []struct {
-		input  string
-		expect LogLevel
-	}{
-		{"trace", TraceLevel},
-		{"TRACE", TraceLevel},
-		{"debug", DebugLevel},
-		{"DEBUG", DebugLevel},
-		{"info", InfoLevel},
-		{"INFO", InfoLevel},
-		{"warn", WarnLevel},
-		{"WARN", WarnLevel},
-		{"error", ErrorLevel},
-		{"ERROR", ErrorLevel},
-		{"fatal", FatalLevel},
-		{"FATAL", FatalLevel},
-		{"unknown", InfoLevel},
-		{"", InfoLevel},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := ParseLogLevel(tt.input); got != tt.expect {
-				t.Errorf("ParseLogLevel(%v) = %v, want %v", tt.input, got, tt.expect)
-			}
-		})
-	}
-}
-
-// TestLoggerBasic 测试基本日志功能
-func TestLoggerBasic(t *testing.T) {
-	var buf bytes.Buffer
-
-	cfg := Config{
-		ConsoleLevel: "TRACE",
-		FileLevel:    "TRACE",
-		Tag:          "TEST",
-	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	logger.fileOut = &buf
-
-	logger.Tracef("trace message")
-	logger.Debugf("debug message")
-	logger.Infof("info message")
-	logger.Warnf("warn message")
-	logger.Errorf("error message")
-	logger.Fatalf("fatal message")
-
-	// 等待异步队列处理完成
-	logger.Flush()
-
-	output := buf.String()
-
-	expectedLevels := []string{"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"}
-	expectedMessages := []string{"trace message", "debug message", "info message", "warn message", "error message", "fatal message"}
-
-	for i, level := range expectedLevels {
-		if !strings.Contains(output, level) {
-			t.Errorf("Output should contain level %v", level)
-		}
-		if !strings.Contains(output, expectedMessages[i]) {
-			t.Errorf("Output should contain message %v", expectedMessages[i])
-		}
-	}
-
-	if !strings.Contains(output, "[TEST]") {
-		t.Errorf("Output should contain tag [TEST]")
-	}
-
-	if !strings.Contains(output, "[20") {
-		t.Errorf("Output should contain timestamp")
-	}
-
-	fmt.Println("=== TestLoggerBasic 输出示例 ===")
-}
-
-// TestLoggerFormat 测试日志格式
-func TestLoggerFormat(t *testing.T) {
-	var buf bytes.Buffer
-
-	cfg := Config{
-		ConsoleLevel: "DEBUG",
-		Tag:          "FORMAT-TEST",
-	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	logger.fileOut = &buf
-
-	logger.Infof("test message")
-	logger.Flush()
-
-	output := buf.String()
-
-	parts := []string{
-		"[",
-		"] [FORMAT-TEST]",
-		"INFO",
-		"|",
-		"test message",
-	}
-
-	for _, part := range parts {
-		if !strings.Contains(output, part) {
-			t.Errorf("Output should contain %v, got: %v", part, output)
-		}
-	}
-
-	fmt.Println("=== TestLoggerFormat 输出示例 ===")
-}
-
-// TestLoggerFormatf 测试格式化日志
-func TestLoggerFormatf(t *testing.T) {
-	var buf bytes.Buffer
-
-	cfg := Config{
-		ConsoleLevel: "DEBUG",
-		Tag:          "FORMATF-TEST",
-	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	logger.fileOut = &buf
-
-	logger.Infof("user %s logged in from %s", "alice", "192.168.1.1")
-	logger.Debugf("count: %d, ratio: %.2f", 42, 3.14159)
-	logger.Flush()
-
-	output := buf.String()
-
-	if !strings.Contains(output, "user alice logged in from 192.168.1.1") {
-		t.Errorf("Infof should format correctly, got: %v", output)
-	}
-	if !strings.Contains(output, "count: 42") {
-		t.Errorf("Debugf should format correctly, got: %v", output)
-	}
-	if !strings.Contains(output, "ratio: 3.14") {
-		t.Errorf("Debugf should format correctly, got: %v", output)
-	}
-
-	fmt.Println("=== TestLoggerFormatf 输出示例 ===")
-}
-
-// TestLoggerWithTag 测试 WithTag 功能
-func TestLoggerWithTag(t *testing.T) {
-	var buf bytes.Buffer
-
-	cfg := Config{
-		ConsoleLevel: "DEBUG",
-		Tag:          "MAIN",
-	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	logger.fileOut = &buf
-
-	logger.Infof("main message")
-
-	ddnsLogger := logger.WithTag("DDNS")
-	ddnsLogger.Infof("DDNS started")
-
-	uapiLogger := logger.WithTag("UAPI")
-	uapiLogger.Debugf("UAPI connected")
-
-	logger.Flush()
-
-	output := buf.String()
-
-	if !strings.Contains(output, "[DDNS]") {
-		t.Errorf("Output should contain [DDNS] tag")
-	}
-	if !strings.Contains(output, "[UAPI]") {
-		t.Errorf("Output should contain [UAPI] tag")
-	}
-	if !strings.Contains(output, "[MAIN]") {
-		t.Errorf("Original logger should keep [MAIN] tag")
-	}
-
-	fmt.Println("=== TestLoggerWithTag 输出示例 ===")
-}
-
-// TestLoggerLevelFilter 测试日志级别过滤
-func TestLoggerLevelFilter(t *testing.T) {
-	var consoleBuf, fileBuf bytes.Buffer
-
-	cfg := Config{
-		ConsoleLevel: "WARN",
-		FileLevel:    "WARN",
-		Tag:          "LEVEL-TEST",
-	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &consoleBuf)
-	logger.fileOut = &fileBuf
-
-	logger.Tracef("trace should be filtered")
-	logger.Debugf("debug should be filtered")
-	logger.Infof("info should be filtered")
-	logger.Warnf("warn should pass")
-	logger.Errorf("error should pass")
-	logger.Fatalf("fatal should pass")
-
-	logger.Flush()
-
-	consoleOutput := consoleBuf.String()
-	fileOutput := fileBuf.String()
-
-	if strings.Contains(consoleOutput, "trace should be filtered") {
-		t.Error("TRACE should be filtered")
-	}
-	if strings.Contains(consoleOutput, "debug should be filtered") {
-		t.Error("DEBUG should be filtered")
-	}
-	if strings.Contains(consoleOutput, "info should be filtered") {
-		t.Error("INFO should be filtered")
-	}
-	if !strings.Contains(consoleOutput, "warn should pass") {
-		t.Error("WARN should pass on console")
-	}
-	if !strings.Contains(consoleOutput, "error should pass") {
-		t.Error("ERROR should pass on console")
-	}
-	if !strings.Contains(consoleOutput, "fatal should pass") {
-		t.Error("FATAL should pass on console")
-	}
-
-	if strings.Contains(fileOutput, "trace should be filtered") {
-		t.Error("TRACE should be filtered on file")
-	}
-	if strings.Contains(fileOutput, "debug should be filtered") {
-		t.Error("DEBUG should be filtered on file")
-	}
-	if strings.Contains(fileOutput, "info should be filtered") {
-		t.Error("INFO should be filtered on file")
-	}
-	if !strings.Contains(fileOutput, "warn should pass") {
-		t.Error("WARN should pass on file")
-	}
-	if !strings.Contains(fileOutput, "error should pass") {
-		t.Error("ERROR should pass on file")
-	}
-	if !strings.Contains(fileOutput, "fatal should pass") {
-		t.Error("FATAL should pass on file")
-	}
-
-	fmt.Println("=== TestLoggerLevelFilter 输出示例 ===")
-}
-
-// TestLoggerSetLevel 测试动态设置日志级别
-func TestLoggerSetLevel(t *testing.T) {
-	var consoleBuf, fileBuf bytes.Buffer
-
-	cfg := Config{
-		ConsoleLevel: "ERROR",
-		FileLevel:    "ERROR",
-		Tag:          "SETLEVEL-TEST",
-	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &consoleBuf)
-	logger.fileOut = &fileBuf
-
-	logger.Infof("before level change")
-	logger.Flush()
-	if strings.Contains(consoleBuf.String(), "before level change") {
-		t.Error("INFO should be filtered at ERROR consoleLevel")
-	}
-	if strings.Contains(fileBuf.String(), "before level change") {
-		t.Error("INFO should be filtered at ERROR fileLevel")
-	}
-
-	logger.SetConsoleLevel(InfoLevel)
-	consoleBuf.Reset()
-	fileBuf.Reset()
-
-	logger.Infof("after console level change")
-	logger.Flush()
-	if !strings.Contains(consoleBuf.String(), "after console level change") {
-		t.Error("INFO should pass after console level change")
-	}
-	if strings.Contains(fileBuf.String(), "after console level change") {
-		t.Error("INFO should still be filtered by fileLevel ERROR")
-	}
-
-	logger.SetFileLevel(InfoLevel)
-	consoleBuf.Reset()
-	fileBuf.Reset()
-
-	logger.Infof("after both levels changed")
-	logger.Flush()
-	if !strings.Contains(consoleBuf.String(), "after both levels changed") {
-		t.Error("INFO should pass after both levels changed")
-	}
-	if !strings.Contains(fileBuf.String(), "after both levels changed") {
-		t.Error("INFO should pass after fileLevel changed")
-	}
-
-	fmt.Println("=== TestLoggerSetLevel 输出示例 ===")
-}
-
-// TestLoggerFileOutput 测试文件输出
-func TestLoggerFileOutput(t *testing.T) {
+// TestLoggerBasicAndTag 测试基础日志写入与 Tag 功能
+func TestLoggerBasicAndTag(t *testing.T) {
 	tmpDir := t.TempDir()
 	logFile := filepath.Join(tmpDir, "test.log")
 
 	cfg := Config{
-		ConsoleLevel: "INFO",
-		FileLevel:    "DEBUG",
+		ConsoleLevel: "debug",
+		FileLevel:    "debug",
 		LogFile:      logFile,
-		Tag:          "FILE-TEST",
+		DefaultTag:   "MAIN",
 	}
 
 	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
+	defer logger.Close()
 
-	logger.Debugf("debug to file only")
-	logger.Infof("info to both")
-	logger.Errorf("error to both")
+	logger.Infof("user %s logged in", "alice")
+	logger.Debugf("debug message")
 
-	logger.Flush()
-	logger.Close()
+	subLogger := logger.WithTag("UAPI")
+	subLogger.Warnf("connection lost")
+
+	// 确保刷入磁盘
+	logger.Sync()
 
 	content, err := os.ReadFile(logFile)
 	if err != nil {
-		t.Fatalf("Failed to read log file: %v", err)
+		t.Fatalf("读取日志文件失败: %v", err)
 	}
 
 	output := string(content)
 
-	if !strings.Contains(output, "debug to file only") {
-		t.Error("Log file should contain DEBUG level")
+	// 验证内容
+	if !strings.Contains(output, "user alice logged in") {
+		t.Error("Infof 格式化失败")
 	}
-	if !strings.Contains(output, "info to both") {
-		t.Error("Log file should contain INFO level")
+	if !strings.Contains(output, "debug message") {
+		t.Error("Debugf 写入失败")
 	}
-	if !strings.Contains(output, "error to both") {
-		t.Error("Log file should contain ERROR level")
+	if !strings.Contains(output, "connection lost") {
+		t.Error("Warnf 写入失败")
 	}
 
-	fmt.Println("=== TestLoggerFileOutput 文件内容 ===")
+	// 验证 Tag
+	if !strings.Contains(output, `[MAIN]`) {
+		t.Error("默认 Tag MAIN 未正确输出")
+	}
+	if !strings.Contains(output, `[UAPI]`) {
+		t.Error("WithTag 衍生 logger 失败")
+	}
 }
 
-// TestLoggerDefaultLogger 测试默认日志记录器
-func TestLoggerDefaultLogger(t *testing.T) {
-	var buf bytes.Buffer
-	oldOut := DefaultLogger.consoleOut
-	oldFile := DefaultLogger.fileOut
-	DefaultLogger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	DefaultLogger.fileOut = &buf
-	defer func() {
-		DefaultLogger.consoleOut = oldOut
-		DefaultLogger.fileOut = oldFile
-	}()
-
-	DefaultLogger.Infof("global info message")
-	DefaultLogger.Errorf("global %s message", "error")
-
-	DefaultLogger.Flush()
-
-	output := buf.String()
-
-	if !strings.Contains(output, "global info message") {
-		t.Error("Global Info should work")
-	}
-	if !strings.Contains(output, "global error message") {
-		t.Error("Global Errorf should work")
-	}
-	if !strings.Contains(output, "[wg-quick-win]") {
-		t.Error("Default logger should have wg-quick-win tag")
-	}
-
-	fmt.Println("=== TestLoggerDefaultLogger 输出示例 ===")
-}
-
-// TestLoggerCallerLocation 测试调用者位置获取
-func TestLoggerCallerLocation(t *testing.T) {
-	var buf bytes.Buffer
+// TestLoggerLevelFilter 测试文件级别的过滤
+func TestLoggerLevelFilter(t *testing.T) {
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "level.log")
 
 	cfg := Config{
-		ConsoleLevel: "DEBUG",
-		Tag:          "CALLER-TEST",
+		ConsoleLevel: "info",
+		FileLevel:    "warn", // 文件仅记录 warn 及以上
+		LogFile:      logFile,
 	}
 
 	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	logger.fileOut = &buf
+	defer logger.Close()
 
-	logger.Infof("test caller location")
-	logger.Flush()
+	logger.Infof("this should not be in file")
+	logger.Warnf("this should be in file")
+	logger.Sync()
 
-	output := buf.String()
+	content, _ := os.ReadFile(logFile)
+	output := string(content)
 
-	if !strings.Contains(output, ".go:") {
-		t.Errorf("Output should contain file location, got: %v", output)
+	if strings.Contains(output, "this should not be in file") {
+		t.Error("Info 级别未被正确过滤")
 	}
-
-	fmt.Println("=== TestLoggerCallerLocation 输出示例 ===")
+	if !strings.Contains(output, "this should be in file") {
+		t.Error("Warn 级别写入失败")
+	}
 }
 
-// TestLoggerConcurrent 测试并发安全性
+// TestLoggerConcurrent 测试高并发下的协程安全性
 func TestLoggerConcurrent(t *testing.T) {
-	var buf bytes.Buffer
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "concurrent.log")
 
 	cfg := Config{
-		ConsoleLevel: "DEBUG",
-		Tag:          "CONCURRENT-TEST",
+		ConsoleLevel: "error", // 减少控制台刷屏
+		FileLevel:    "info",
+		LogFile:      logFile,
 	}
 
 	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &buf)
-	logger.fileOut = &buf
+	defer logger.Close()
 
-	done := make(chan bool, 10)
-	for i := 0; i < 10; i++ {
+	var wg sync.WaitGroup
+
+	goroutineCount := 20
+	logsPerGoroutine := 100
+
+	for i := 0; i < goroutineCount; i++ {
+		wg.Add(1)
 		go func(id int) {
-			goLogger := logger.WithTag(fmt.Sprintf("GO-%d", id))
-			for j := 0; j < 100; j++ {
-				goLogger.Infof("message %d from goroutine %d", j, id)
+			defer wg.Done()
+			gLogger := logger.WithTag("GOROUTINE")
+			for j := 0; j < logsPerGoroutine; j++ {
+				gLogger.Infof("message %d from goroutine %d", j, id)
 			}
-			done <- true
 		}(i)
 	}
 
-	for i := 0; i < 10; i++ {
-		<-done
-	}
+	wg.Wait()
+	logger.Sync()
 
-	logger.Flush()
+	content, _ := os.ReadFile(logFile)
+	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
 
-	output := buf.String()
-	if len(output) == 0 {
-		t.Error("Concurrent logging should produce output")
+	expectedLines := goroutineCount * logsPerGoroutine
+	if len(lines) < expectedLines {
+		t.Errorf("并发日志丢失: 预期 %d 行，实际 %d 行", expectedLines, len(lines))
 	}
-
-	fmt.Println("=== TestLoggerConcurrent 输出示例 (前 10 行) ===")
-	lines := strings.Split(strings.TrimSpace(output), "\n")
-	for i := 0; i < 10 && i < len(lines); i++ {
-		fmt.Println(lines[i])
-	}
-	fmt.Printf("... 共 %d 行\n", len(lines))
 }
 
-// ptrInt 返回 int 指针的辅助函数
-func ptrInt(v int) *int {
-	return &v
-}
-
-// TestLoggerRotate 测试日志轮转功能
+// TestLoggerRotate 测试 lumberjack 日志轮转功能
 func TestLoggerRotate(t *testing.T) {
 	tmpDir := t.TempDir()
 	logFile := filepath.Join(tmpDir, "rotate.log")
 
 	cfg := Config{
-		ConsoleLevel: "INFO",
-		FileLevel:    "DEBUG",
+		ConsoleLevel: "error",
+		FileLevel:    "info",
 		LogFile:      logFile,
-		Tag:          "ROTATE-TEST",
-		Rotate:       ptrInt(3), // 保留 3 个备份文件
-		MaxSize:      100,       // 设置较小的值以便测试轮转
+		MaxSize:      1,
+		MaxBackups:   3,
 	}
 
 	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
+	defer logger.Close()
 
-	// 写入足够多的日志触发轮转
-	for i := 0; i < 20; i++ {
-		logger.Infof("message %d - this is a longer log line to trigger rotation", i)
+	// 构造一个约 100KB 的大字符串
+	bigStr := strings.Repeat("A", 100*1024)
+
+	// 写入 15 次，约 1.5MB，足以触发 1MB 的轮转
+	for i := 0; i < 15; i++ {
+		logger.Infof("filler data: %s", bigStr)
 	}
 
-	logger.Flush()
-	logger.Close()
+	logger.Sync()
 
-	// 等待后台 goroutine 退出
-	time.Sleep(100 * time.Millisecond)
-
-	// 检查轮转后的文件
-	rotatedFile := logFile + ".1"
-	if _, err := os.Stat(rotatedFile); os.IsNotExist(err) {
-		t.Error("Rotated log file should exist")
+	// 检查目录下是否有轮转生成的备份文件 (lumberjack 的命名规则通常带有时间戳)
+	files, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("读取目录失败: %v", err)
 	}
 
-	// 检查当前日志文件应该存在且较小
-	if _, err := os.Stat(logFile); os.IsNotExist(err) {
-		t.Error("Current log file should exist")
+	logFileCount := 0
+	for _, f := range files {
+		if strings.HasPrefix(f.Name(), "rotate") && strings.Contains(f.Name(), ".log") {
+			logFileCount++
+		}
 	}
 
-	fmt.Println("=== TestLoggerRotate 轮转测试通过 ===")
+	if logFileCount < 2 {
+		t.Errorf("日志轮转未触发，当前目录下的日志文件数: %d", logFileCount)
+	}
 }
 
-// TestLoggerRotateDisabled 测试禁用日志轮转
-func TestLoggerRotateDisabled(t *testing.T) {
+// TestLoggerShowCallerConfig 测试 ShowCaller 配置项是否生效及继承机制
+func TestLoggerShowCallerConfig(t *testing.T) {
 	tmpDir := t.TempDir()
-	logFile := filepath.Join(tmpDir, "norotate.log")
 
-	cfg := Config{
-		ConsoleLevel: "INFO",
-		FileLevel:    "DEBUG",
+	t.Run("ShowCaller=true", func(t *testing.T) {
+		logFile := filepath.Join(tmpDir, "caller_true.log")
+		cfg := Config{
+			ConsoleLevel: "info",
+			FileLevel:    "info",
+			LogFile:      logFile,
+			ShowCaller:   true,
+		}
+
+		logger := New(cfg)
+		defer logger.Close()
+
+		logger.Infof("this log should have caller info")
+		logger.Sync()
+
+		content, _ := os.ReadFile(logFile)
+		output := string(content)
+
+		// 检查输出中是否包含源文件位置，例如 [logger_test.go:xxx]
+		if !strings.Contains(output, "logger_test.go:") {
+			t.Errorf("配置了 ShowCaller=true，预期输出包含 caller 信息，但实际没有。\n实际输出: %s", output)
+		}
+	})
+
+	t.Run("ShowCaller=false", func(t *testing.T) {
+		logFile := filepath.Join(tmpDir, "caller_false.log")
+		cfg := Config{
+			ConsoleLevel: "info",
+			FileLevel:    "info",
+			LogFile:      logFile,
+			ShowCaller:   false,
+		}
+
+		logger := New(cfg)
+		defer logger.Close()
+
+		logger.Infof("this log should NOT have caller info")
+		logger.Sync()
+
+		content, _ := os.ReadFile(logFile)
+		output := string(content)
+
+		// 检查输出中是否没有了源文件位置
+		if strings.Contains(output, "logger_test.go:") {
+			t.Errorf("配置了 ShowCaller=false，预期输出不应包含 caller 信息，但实际包含了。\n实际输出: %s", output)
+		}
+	})
+
+	t.Run("WithTag Inherits ShowCaller", func(t *testing.T) {
+		logFile := filepath.Join(tmpDir, "caller_tag_false.log")
+		cfg := Config{
+			ConsoleLevel: "info",
+			FileLevel:    "info",
+			LogFile:      logFile,
+			ShowCaller:   false, // 根配置关闭
+		}
+
+		// 测试 WithTag 衍生出的新 Logger 是否继承了 false
+		logger := New(cfg).WithTag("TEST_TAG")
+		defer logger.Close()
+
+		logger.Infof("tagged log should NOT have caller info either")
+		logger.Sync()
+
+		content, _ := os.ReadFile(logFile)
+		output := string(content)
+
+		if strings.Contains(output, "logger_test.go:") {
+			t.Errorf("衍生 Logger 未正确继承 ShowCaller=false 的属性。\n实际输出: %s", output)
+		}
+		if !strings.Contains(output, "[TEST_TAG]") {
+			t.Errorf("Tag 写入失败。\n实际输出: %s", output)
+		}
+	})
+}
+
+// TestDefaultLogger 测试包级别 Default 实例
+func TestDefaultLogger(t *testing.T) {
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "default.log")
+
+	InitDefault(Config{
+		ConsoleLevel: "debug",
+		FileLevel:    "debug",
 		LogFile:      logFile,
-		Tag:          "NOROTATE-TEST",
-		Rotate:       ptrInt(0), // 禁用轮转
-		MaxSize:      100,
+		DefaultTag:   "GLOBAL",
+	})
+	defer Default.Close()
+
+	Default.Infof("global logger test")
+	Default.Sync()
+
+	content, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(content), "global logger test") {
+		t.Error("Default logger 写入失败")
 	}
-
-	logger := New(cfg)
-	logger.consoleOut = newMultiWriter(os.Stdout, &bytes.Buffer{})
-
-	for i := 0; i < 20; i++ {
-		logger.Infof("message %d - this is a longer log line", i)
-	}
-
-	logger.Flush()
-	logger.Close()
-
-	// 检查不应该有轮转文件
-	rotatedFile := logFile + ".1"
-	if _, err := os.Stat(rotatedFile); !os.IsNotExist(err) {
-		t.Error("Rotated log file should NOT exist when rotate is disabled")
-	}
-
-	fmt.Println("=== TestLoggerRotateDisabled 禁用轮转测试通过 ===")
 }
