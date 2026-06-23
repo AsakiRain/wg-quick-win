@@ -166,6 +166,37 @@ func (m *WgBinManager) GetStatus(name string) (*Status, error) {
 	}, nil
 }
 
+// UpdatePeerEndpoint 更新运行中接口的单个 Peer endpoint。
+func (m *WgBinManager) UpdatePeerEndpoint(iface string, peer wgtypes.Key, endpoint *net.UDPAddr) error {
+	if iface == "" {
+		return errors.New("interface name is required")
+	}
+	if endpoint == nil {
+		return errors.New("endpoint is required")
+	}
+
+	m.mu.RLock()
+	_, ok := m.instances[iface]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("interface %s not found", iface)
+	}
+
+	uapi, err := m.newUAPI(iface)
+	if err != nil {
+		return err
+	}
+	defer uapi.Close()
+
+	return uapi.SetConfig(&wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{{
+			PublicKey:  peer,
+			UpdateOnly: true,
+			Endpoint:   endpoint,
+		}},
+	})
+}
+
 // ListInterfaces 列出当前实例名。
 func (m *WgBinManager) ListInterfaces() []string {
 	m.mu.RLock()

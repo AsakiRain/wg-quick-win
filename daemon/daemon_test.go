@@ -3,9 +3,15 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"github.com/wg-quick-win/wg-quick-win/wireguard"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 type daemonRunner struct {
@@ -89,5 +95,57 @@ func TestBuildDaemon(t *testing.T) {
 	}
 	if d == nil {
 		t.Fatal("daemon should not be nil")
+	}
+}
+
+func TestBuildDaemonWithDDNSComponent(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteDomainIface(t, filepath.Join(dir, "wg0.conf"), "peer.example.com")
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.ConfigDir = dir
+	cfg.DDNS.Enabled = true
+	cfg.DDNS.Interval = time.Hour
+
+	rt := &Runtime{
+		Config:    cfg,
+		Resolver:  &fakeResolver{ips: map[string][]net.IP{}},
+		WgManager: wireguard.NewWgBinManager("wg.exe", dir),
+	}
+	d, err := BuildDaemon(rt)
+	if err != nil {
+		t.Fatalf("build daemon failed: %v", err)
+	}
+
+	svc, ok := d.service.(*Service)
+	if !ok {
+		t.Fatal("daemon service should be Service")
+	}
+	if svc.component == nil {
+		t.Fatal("ddns component should be attached")
+	}
+
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("service start failed: %v", err)
+	}
+	if err := svc.Stop(context.Background()); err != nil {
+		t.Fatalf("service stop failed: %v", err)
+	}
+}
+
+func mustWriteDomainIface(t *testing.T, path, host string) {
+	t.Helper()
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate private key failed: %v", err)
+	}
+	peerKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate peer key failed: %v", err)
+	}
+	content := "[Interface]\nPrivateKey = " + privateKey.String() + "\nAddress = 10.0.0.1/24\n\n" +
+		"[Peer]\nPublicKey = " + peerKey.PublicKey().String() + "\nEndpoint = " + host + ":51820\nAllowedIPs = 10.0.0.2/32\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write iface failed: %v", err)
 	}
 }

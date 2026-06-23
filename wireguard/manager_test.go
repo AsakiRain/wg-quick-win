@@ -1,11 +1,13 @@
 package wireguard
 
 import (
+	"net"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 func TestWgBinManagerStartStop(t *testing.T) {
@@ -113,5 +115,60 @@ func TestWgBinManagerAutoCleanupOnExit(t *testing.T) {
 			t.Fatal("instance should be auto-cleaned after process exit")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestWgBinManagerUpdatePeerEndpoint(t *testing.T) {
+	backend := &mockBackend{}
+	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.instances["wg0"] = NewWgBinInstance("wg0", os.Args[0])
+	mgr.newUAPI = func(iface string) (*UAPIClient, error) {
+		return NewUAPIClientWithBackend(iface, backend)
+	}
+
+	priv, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate key failed: %v", err)
+	}
+	peer := priv.PublicKey()
+	endpoint := &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 51820}
+
+	if err := mgr.UpdatePeerEndpoint("wg0", peer, endpoint); err != nil {
+		t.Fatalf("update endpoint failed: %v", err)
+	}
+
+	if backend.cfgName != "wg0" {
+		t.Fatalf("unexpected interface: %s", backend.cfgName)
+	}
+	if backend.cfg == nil || len(backend.cfg.Peers) != 1 {
+		t.Fatalf("expected one peer update, got %#v", backend.cfg)
+	}
+	got := backend.cfg.Peers[0]
+	if got.PublicKey != peer {
+		t.Fatal("peer key mismatch")
+	}
+	if !got.UpdateOnly {
+		t.Fatal("peer update should be incremental")
+	}
+	if got.Endpoint == nil || !got.Endpoint.IP.Equal(endpoint.IP) || got.Endpoint.Port != endpoint.Port {
+		t.Fatalf("endpoint mismatch: %#v", got.Endpoint)
+	}
+}
+
+func TestWgBinManagerUpdatePeerEndpointValidation(t *testing.T) {
+	mgr := NewWgBinManager("", "")
+	priv, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate key failed: %v", err)
+	}
+
+	if err := mgr.UpdatePeerEndpoint("", priv.PublicKey(), &net.UDPAddr{}); err == nil {
+		t.Fatal("empty interface should fail")
+	}
+	if err := mgr.UpdatePeerEndpoint("wg0", priv.PublicKey(), nil); err == nil {
+		t.Fatal("nil endpoint should fail")
+	}
+	if err := mgr.UpdatePeerEndpoint("wg0", priv.PublicKey(), &net.UDPAddr{}); err == nil {
+		t.Fatal("unknown interface should fail")
 	}
 }

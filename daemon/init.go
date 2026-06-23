@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"fmt"
+	"net"
 
-	"github.com/wg-quick-win/wg-quick-win/pkg/logger"
+	"github.com/AsakiRain/logger-go"
+	"github.com/wg-quick-win/wg-quick-win/ipc"
 	"github.com/wg-quick-win/wg-quick-win/resolver"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
 	"github.com/wg-quick-win/wg-quick-win/wireguard"
@@ -11,11 +13,12 @@ import (
 
 // Runtime 持有服务运行期依赖。
 type Runtime struct {
-	Config     *wgconfig.GlobalConfig
-	Logger     *logger.Logger
-	WgManager  *wireguard.WgBinManager
-	Resolver   resolver.Resolver
-	ConfigPath string
+	Config         *wgconfig.GlobalConfig
+	Logger         *logger.Logger
+	WgManager      *wireguard.WgBinManager
+	Resolver       resolver.Resolver
+	ConfigPath     string
+	NewIPCListener func() (net.Listener, error)
 }
 
 // InitFromConfigPath 加载配置并初始化运行时依赖。
@@ -96,6 +99,9 @@ func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, er
 		WgManager:  mgr,
 		Resolver:   res,
 		ConfigPath: configPath,
+		NewIPCListener: func() (net.Listener, error) {
+			return ipc.ListenNamedPipe("")
+		},
 	}, nil
 }
 

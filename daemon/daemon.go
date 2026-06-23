@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net"
 
+	"github.com/wg-quick-win/wg-quick-win/ipc"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
 )
 
@@ -77,7 +79,161 @@ func BuildDaemon(rt *Runtime) (*Daemon, error) {
 		return nil, fmt.Errorf("runtime is nil")
 	}
 
-	svc := NewService(nil)
+	component, err := buildServiceComponent(rt)
+	if err != nil {
+		return nil, err
+	}
+	svc := NewService(component)
 	bs := &autoStarter{cfg: rt.Config, starter: rt.WgManager}
 	return NewDaemon(svc, bs), nil
+}
+
+type ddnsServiceComponent struct {
+	rt      *Runtime
+	monitor *DDNSMonitor
+}
+
+func buildServiceComponent(rt *Runtime) (Component, error) {
+	if rt.Config == nil {
+		return nil, fmt.Errorf("runtime config is nil")
+	}
+	var components []Component
+	if rt.Config.DDNS.Enabled && rt.Resolver != nil && rt.WgManager != nil {
+		components = append(components, &ddnsServiceComponent{rt: rt})
+	}
+
+	if rt.NewIPCListener != nil && rt.WgManager != nil {
+		handler, err := NewIPCHandler(rt)
+		if err != nil {
+			return nil, err
+		}
+		components = append(components, newIPCServerComponent(rt.NewIPCListener, handler))
+	}
+
+	switch len(components) {
+	case 0:
+		return nil, nil
+	case 1:
+		return components[0], nil
+	default:
+		return componentGroup(components), nil
+	}
+}
+
+func (c *ddnsServiceComponent) Start(ctx context.Context) error {
+	monitor, err := NewDDNSMonitor(&c.rt.Config.DDNS, c.rt.Resolver, c.rt.WgManager)
+	if err != nil {
+		return err
+	}
+
+	ifaces, err := wgconfig.ScanInterfaceConfigs(c.rt.Config.StartOnBoot.ConfigDir)
+	if err != nil {
+		return err
+	}
+	for name, cfg := range ifaces {
+		cfg.Name = name
+		if err := monitor.AddInterface(cfg); err != nil {
+			return err
+		}
+	}
+
+	if err := monitor.Start(ctx); err != nil {
+		return err
+	}
+	c.monitor = monitor
+	return nil
+}
+
+func (c *ddnsServiceComponent) Stop(ctx context.Context) error {
+	if c == nil || c.monitor == nil {
+		return nil
+	}
+	return c.monitor.Stop(ctx)
+}
+
+type componentGroup []Component
+
+func (g componentGroup) Start(ctx context.Context) error {
+	started := make([]Component, 0, len(g))
+	for _, component := range g {
+		if component == nil {
+			continue
+		}
+		if err := component.Start(ctx); err != nil {
+			for i := len(started) - 1; i >= 0; i-- {
+				_ = started[i].Stop(ctx)
+			}
+			return err
+		}
+		started = append(started, component)
+	}
+	return nil
+}
+
+func (g componentGroup) Stop(ctx context.Context) error {
+	var err error
+	for i := len(g) - 1; i >= 0; i-- {
+		if g[i] == nil {
+			continue
+		}
+		if stopErr := g[i].Stop(ctx); stopErr != nil && err == nil {
+			err = stopErr
+		}
+	}
+	return err
+}
+
+type ipcServerComponent struct {
+	newListener func() (net.Listener, error)
+	handler     ipc.Handler
+	cancel      context.CancelFunc
+	done        chan error
+	listener    net.Listener
+}
+
+func newIPCServerComponent(newListener func() (net.Listener, error), handler ipc.Handler) *ipcServerComponent {
+	return &ipcServerComponent{newListener: newListener, handler: handler}
+}
+
+func (c *ipcServerComponent) Start(ctx context.Context) error {
+	listener, err := c.newListener()
+	if err != nil {
+		return err
+	}
+
+	server, err := ipc.NewServer(listener, c.handler)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	c.cancel = cancel
+	c.listener = listener
+	c.done = make(chan error, 1)
+	go func() {
+		c.done <- server.Serve(runCtx)
+	}()
+	return nil
+}
+
+func (c *ipcServerComponent) Stop(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.listener != nil {
+		_ = c.listener.Close()
+	}
+	if c.done == nil {
+		return nil
+	}
+	select {
+	case err := <-c.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
