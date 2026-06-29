@@ -28,6 +28,8 @@ const (
 	RequestDDNSForceUpdate
 	RequestServiceInstall
 	RequestServiceUninstall
+	RequestList
+	RequestWG
 )
 
 // Request 表示 CLI 发给服务的请求。

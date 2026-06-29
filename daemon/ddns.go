@@ -10,6 +10,7 @@ import (
 
 	"github.com/wg-quick-win/wg-quick-win/resolver"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"github.com/wg-quick-win/wg-quick-win/wireguard"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
@@ -18,6 +19,14 @@ const defaultDDNSInterval = 60 * time.Second
 // EndpointUpdater 抽象 WireGuard endpoint 更新能力，便于测试和后续 IPC 复用。
 type EndpointUpdater interface {
 	UpdatePeerEndpoint(iface string, peer wgtypes.Key, endpoint *net.UDPAddr) error
+}
+
+type endpointStatusProvider interface {
+	GetStatus(name string) (*wireguard.Status, error)
+}
+
+type currentEndpointProvider interface {
+	GetPeerEndpoint(iface string, peer wgtypes.Key) (*net.UDPAddr, error)
 }
 
 // DDNSMonitor 监控域名 endpoint，并在解析结果变化时更新 WireGuard 配置。
@@ -45,6 +54,17 @@ type DomainEndpoint struct {
 	PublicKey wgtypes.Key
 	Host      string
 	Port      int
+}
+
+type DDNSCheckResult struct {
+	Interface  string
+	Peer       wgtypes.Key
+	Host       string
+	Port       int
+	ResolvedIP net.IP
+	Updated    bool
+	Skipped    string
+	Error      string
 }
 
 // NewDDNSMonitor 创建 DDNS 监控器。
@@ -109,20 +129,74 @@ func (m *DDNSMonitor) RemoveInterface(name string) {
 	m.mu.Unlock()
 }
 
+// SetInterfaces replaces the monitored interface set using DDNS filtering rules.
+func (m *DDNSMonitor) SetInterfaces(configs map[string]*wgconfig.InterfaceConfig) error {
+	if m == nil {
+		return errors.New("ddns monitor is nil")
+	}
+
+	next := make(map[string]*InterfaceMonitor)
+	for name, cfg := range configs {
+		if cfg == nil {
+			continue
+		}
+		cfg.Name = name
+		if !m.config.ShouldCheckDDNS(name) {
+			continue
+		}
+		endpoints := domainEndpoints(cfg)
+		if len(endpoints) == 0 {
+			continue
+		}
+		next[name] = &InterfaceMonitor{
+			Name:         name,
+			Config:       cfg,
+			Endpoints:    endpoints,
+			LastKnownIPs: make(map[wgtypes.Key]net.IP),
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name, im := range next {
+		if existing, ok := m.interfaces[name]; ok {
+			for peer, ip := range existing.LastKnownIPs {
+				if _, stillMonitored := im.Endpoints[peer]; stillMonitored {
+					im.LastKnownIPs[peer] = append(net.IP(nil), ip...)
+				}
+			}
+		}
+	}
+	m.interfaces = next
+	return nil
+}
+
 // CheckOnce 执行一次 DDNS 检查。
 func (m *DDNSMonitor) CheckOnce(ctx context.Context) error {
 	if m == nil {
 		return errors.New("ddns monitor is nil")
 	}
 
+	_, err := m.CheckOnceWithResults(ctx)
+	return err
+}
+
+func (m *DDNSMonitor) CheckOnceWithResults(ctx context.Context) ([]DDNSCheckResult, error) {
+	if m == nil {
+		return nil, errors.New("ddns monitor is nil")
+	}
+
 	monitors := m.snapshot()
 	var errs []error
+	var results []DDNSCheckResult
 	for _, im := range monitors {
-		if err := m.checkInterface(ctx, im); err != nil {
+		items, err := m.checkInterface(ctx, im)
+		results = append(results, items...)
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return results, errors.Join(errs...)
 }
 
 // Start 启动后台监控循环。
@@ -215,33 +289,69 @@ func (m *DDNSMonitor) snapshot() []*InterfaceMonitor {
 	return out
 }
 
-func (m *DDNSMonitor) checkInterface(ctx context.Context, im *InterfaceMonitor) error {
+func (m *DDNSMonitor) checkInterface(ctx context.Context, im *InterfaceMonitor) ([]DDNSCheckResult, error) {
 	var errs []error
+	var results []DDNSCheckResult
+	running := true
+	if provider, ok := m.updater.(endpointStatusProvider); ok {
+		status, err := provider.GetStatus(im.Name)
+		running = err == nil && status != nil && status.Running
+	}
 	for peer, endpoint := range im.Endpoints {
+		result := DDNSCheckResult{
+			Interface: im.Name,
+			Peer:      peer,
+			Host:      endpoint.Host,
+			Port:      endpoint.Port,
+		}
+		if !running {
+			result.Skipped = "interface not running"
+			results = append(results, result)
+			continue
+		}
 		ips, err := m.resolver.Resolve(ctx, endpoint.Host)
 		if err != nil {
+			result.Error = err.Error()
+			results = append(results, result)
 			errs = append(errs, fmt.Errorf("%s resolve %s failed: %w", im.Name, endpoint.Host, err))
 			continue
 		}
 
 		ip := firstUsableIP(ips)
 		if ip == nil {
+			result.Error = "no usable IP"
+			results = append(results, result)
 			errs = append(errs, fmt.Errorf("%s resolve %s returned no usable IP", im.Name, endpoint.Host))
 			continue
 		}
+		result.ResolvedIP = ip
+
+		if provider, ok := m.updater.(currentEndpointProvider); ok {
+			current, err := provider.GetPeerEndpoint(im.Name, peer)
+			if err == nil && sameEndpoint(current, ip, endpoint.Port) {
+				m.setLastKnownIP(im.Name, peer, ip)
+				results = append(results, result)
+				continue
+			}
+		}
 
 		if last := im.LastKnownIPs[peer]; last != nil && last.Equal(ip) {
+			results = append(results, result)
 			continue
 		}
 
 		nextEndpoint := &net.UDPAddr{IP: ip, Port: endpoint.Port}
 		if err := m.updater.UpdatePeerEndpoint(im.Name, peer, nextEndpoint); err != nil {
+			result.Error = err.Error()
+			results = append(results, result)
 			errs = append(errs, fmt.Errorf("%s update %s failed: %w", im.Name, endpoint.Host, err))
 			continue
 		}
+		result.Updated = true
+		results = append(results, result)
 		m.setLastKnownIP(im.Name, peer, ip)
 	}
-	return errors.Join(errs...)
+	return results, errors.Join(errs...)
 }
 
 func (m *DDNSMonitor) setLastKnownIP(iface string, peer wgtypes.Key, ip net.IP) {
@@ -284,4 +394,11 @@ func firstUsableIP(ips []net.IP) net.IP {
 		return append(net.IP(nil), ip...)
 	}
 	return nil
+}
+
+func sameEndpoint(current *net.UDPAddr, ip net.IP, port int) bool {
+	if current == nil || ip == nil {
+		return false
+	}
+	return current.Port == port && current.IP.Equal(ip)
 }

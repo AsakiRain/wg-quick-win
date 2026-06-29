@@ -1,0 +1,6 @@
+bin/
+logs/
+*.log
+*.exe
+last-cli-*.txt
+tmp-integration-config.toml

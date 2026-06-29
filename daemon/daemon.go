@@ -84,13 +84,14 @@ func BuildDaemon(rt *Runtime) (*Daemon, error) {
 		return nil, err
 	}
 	svc := NewService(component)
-	bs := &autoStarter{cfg: rt.Config, starter: rt.WgManager}
+	bs := &autoStarter{cfg: rt.Config, starter: newResolvingStarter(rt.Resolver, rt.WgManager)}
 	return NewDaemon(svc, bs), nil
 }
 
 type ddnsServiceComponent struct {
 	rt      *Runtime
 	monitor *DDNSMonitor
+	watcher *InterfaceWatcher
 }
 
 func buildServiceComponent(rt *Runtime) (Component, error) {
@@ -126,29 +127,39 @@ func (c *ddnsServiceComponent) Start(ctx context.Context) error {
 		return err
 	}
 
-	ifaces, err := wgconfig.ScanInterfaceConfigs(c.rt.Config.StartOnBoot.ConfigDir)
+	watcher, err := NewInterfaceWatcher(c.rt.Config.StartOnBoot.ConfigDir, defaultWatchInterval, monitor)
 	if err != nil {
 		return err
 	}
-	for name, cfg := range ifaces {
-		cfg.Name = name
-		if err := monitor.AddInterface(cfg); err != nil {
-			return err
-		}
+	if err := watcher.Sync(); err != nil {
+		return err
 	}
 
 	if err := monitor.Start(ctx); err != nil {
 		return err
 	}
+	if err := watcher.Start(ctx); err != nil {
+		_ = monitor.Stop(ctx)
+		return err
+	}
 	c.monitor = monitor
+	c.watcher = watcher
 	return nil
 }
 
 func (c *ddnsServiceComponent) Stop(ctx context.Context) error {
-	if c == nil || c.monitor == nil {
+	if c == nil {
 		return nil
 	}
-	return c.monitor.Stop(ctx)
+	if c.watcher != nil {
+		if err := c.watcher.Stop(ctx); err != nil {
+			return err
+		}
+	}
+	if c.monitor != nil {
+		return c.monitor.Stop(ctx)
+	}
+	return nil
 }
 
 type componentGroup []Component
@@ -201,7 +212,7 @@ func (c *ipcServerComponent) Start(ctx context.Context) error {
 		return err
 	}
 
-	server, err := ipc.NewServer(listener, c.handler)
+	server, err := ipc.NewServerWithValidator(listener, c.handler, ipc.DefaultConnValidator())
 	if err != nil {
 		_ = listener.Close()
 		return err

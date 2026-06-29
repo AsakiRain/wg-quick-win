@@ -268,3 +268,120 @@ go test ./...
 1. 完成 IPC 安全验证：客户端令牌、Administrators 组、完整性级别。
 2. 实现 CLI 模块并通过 IPC 调用 daemon。
 3. 增加真实 NamedPipe 集成测试或手动测试脚本。
+
+## 9. 2026-06-23 提交后继续执行进度
+
+已完成本地提交：
+
+- `logger-go`
+  - commit：`39dd91f fix close without log file`
+- `wg-quick-win`
+  - commit：`d8e52d5 add ddns monitor and ipc foundation`
+
+提交后继续完成：
+
+- IPC 安全基础。
+  - Windows NamedPipe 客户端改为 `PipeImpLevelIdentification` 连接。
+  - 新增 `ipc.DefaultConnValidator()`。
+  - Windows 上校验服务端连接确实是 `go-winio` NamedPipe 连接。
+  - daemon IPC server 默认挂载该连接验证器。
+- CLI 入口。
+  - 新增 `cmd/wg-quick-win/main.go`。
+  - 支持命令：`install`、`uninstall`、`start-service`、`stop-service`、`service`、`up`、`down`、`status`、`sync`、`ddns-update`。
+  - 接口管理命令通过 IPC NamedPipe 调用 daemon。
+  - 服务安装/卸载/启动/停止直接调用 daemon 服务管理函数。
+- 服务运行入口。
+  - 新增 `daemon.RunServiceFromConfig()`，用于 `service --config ...` 入口。
+  - 新增 `daemon.StartService()` 和 `daemon.StopService()`。
+
+验证：
+
+```text
+go test ./...
+```
+
+当前通过模块：
+
+- `cmd/wg-quick-win`
+- `daemon`
+- `ipc`
+- `resolver`
+- `wgconfig`
+- `wireguard`
+
+后续仍建议：
+
+1. 完成更深的 IPC 客户端令牌校验：Administrators 组、完整性级别。
+2. 增加真实 Windows NamedPipe 手动测试脚本。
+3. 为 CLI 增加参数解析单元测试与更友好的输出。
+
+## 10. 2026-06-23 集成测试前收尾进度
+
+继续完成：
+
+- WireGuard 网络配置。
+  - `WgBinManager.StartInterface` 在 UAPI 配置后会应用 IPv4 地址、MTU、DNS 与 IPv4 AllowedIPs 路由。
+  - `StopInterface` 会删除本次启动添加的路由。
+  - 修正 `wgconfig` 地址解析：`Address = 10.0.0.2/24` 现在保留主机 IP `10.0.0.2`，不再误用网络地址。
+- DDNS watcher。
+  - 新增 `daemon/watcher.go`。
+  - 服务运行中会轮询接口配置目录，新增/删除/修改 `.conf` 后同步刷新 DDNS monitor。
+  - `DDNSMonitor.SetInterfaces` 会保留仍存在 peer 的 last-known IP，避免无变化时重复更新。
+- CLI 测试。
+  - 新增 `cmd/wg-quick-win/main_test.go`。
+  - 覆盖 `--config`、参数校验、内存 IPC 调用。
+- IPC 安全描述符收紧。
+  - NamedPipe SDDL 加入 medium integrity label：`S:(ML;;NW;;;ME)`。
+- 文档、示例与预检脚本。
+  - 新增 `README.md`。
+  - 新增 `examples/config.toml`。
+  - 新增 `examples/interfaces/wg0.conf`。
+  - 新增 `scripts/integration-check.ps1`。
+
+验证：
+
+```text
+go test ./...
+go build -o .\bin\wg-quick-win.exe .\cmd\wg-quick-win
+.\bin\wg-quick-win.exe --help
+.\scripts\integration-check.ps1
+```
+
+结果：
+
+- 单元测试通过。
+- CLI 构建通过。
+- CLI help 正常。
+- 集成预检脚本通过。
+
+当前状态：
+
+- 项目已达到本地 Windows 集成测试前状态。
+- 尚未 push。
+- 当前仍需真实管理员环境、真实 WgBin/Wintun、真实接口配置来验证服务安装、NamedPipe IPC、网络配置、路由、DNS 和 DDNS 端点更新。
+
+## 11. 2026-06-23 Windows 集成测试结果
+
+测试使用本地真实 WireGuard/WgBin 环境完成。为避免提交环境细节，本节不记录真实接口名、密钥、内网地址、endpoint、WgBin 私有路径或 DNS 结果。
+
+集成中发现并修复：
+
+- IPC 放权不能来自普通 TOML 配置。
+  - 已改为安装时选择，并写入 Windows 服务 `binPath`：`service --config ... --allow-interactive-ipc`。
+  - 这需要管理员权限修改服务配置，避免普通用户改配置文件绕过 IPC 策略。
+- `wireguard-mix.exe` 依赖同目录 `wintun.dll`。
+  - 已在 WgBin 启动前解析可执行文件、设置工作目录，并将 Wintun 目录 prepend 到子进程 `PATH`。
+- 域名 endpoint 必须先由 wg-quick-win resolver 解析为 IP。
+  - 启动接口前会使用配置的 system/SOCKS5/HTTP/DoT/DoH/cache resolver 解析域名。
+  - 运行中 `ddns-update` 会读取当前 peer endpoint，IP 未变化时跳过更新，避免无意义重写 endpoint。
+
+已通过：
+
+- `go test ./...`
+- CLI 构建。
+- 服务安装、启动、停止、卸载。
+- 普通非提升 CLI `status`（安装时启用 `--allow-interactive-ipc`）。
+- 接口 `up`、`status`、`wg show`、`ddns-update`、`down`。
+- WgBin 进程启动和退出。
+- IPv4 地址、DNS、路由配置与清理。
+- 服务重启后发现已有 WireGuard 接口。

@@ -24,7 +24,10 @@ func (h *windowsServiceHandler) Execute(args []string, r <-chan svc.ChangeReques
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 	changes <- svc.Status{State: svc.StartPending}
 
-	_ = h.service.Start(context.Background())
+	if err := h.service.Start(context.Background()); err != nil {
+		changes <- svc.Status{State: svc.Stopped}
+		return false, 1
+	}
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
 
 	for c := range r {

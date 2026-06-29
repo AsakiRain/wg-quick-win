@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 
 type fakeInterfaceManager struct {
 	started  []string
+	configs  []*wgconfig.InterfaceConfig
 	stopped  []string
 	statuses map[string]*wireguard.Status
 	updates  []endpointUpdate
@@ -22,6 +24,7 @@ type fakeInterfaceManager struct {
 
 func (m *fakeInterfaceManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	m.started = append(m.started, cfg.Name)
+	m.configs = append(m.configs, cfg)
 	if m.statuses == nil {
 		m.statuses = map[string]*wireguard.Status{}
 	}
@@ -96,6 +99,31 @@ func TestIPCHandlerUpDownStatus(t *testing.T) {
 	}
 }
 
+func TestIPCHandlerUpResolvesDomainEndpointBeforeStart(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteDomainIface(t, filepath.Join(dir, "wg0.conf"), "peer.example.com")
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.ConfigDir = dir
+	manager := &fakeInterfaceManager{statuses: map[string]*wireguard.Status{}}
+	handler := &IPCHandler{
+		cfg:      cfg,
+		resolver: &fakeResolver{ips: map[string][]net.IP{"peer.example.com": {net.ParseIP("203.0.113.10")}}},
+		manager:  manager,
+	}
+
+	if _, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestUp, Interface: "wg0"}); err != nil {
+		t.Fatalf("up failed: %v", err)
+	}
+	if len(manager.configs) != 1 {
+		t.Fatalf("expected one started config, got %d", len(manager.configs))
+	}
+	endpoint := manager.configs[0].Peers[0].Endpoint
+	if endpoint == nil || !endpoint.IP.Equal(net.ParseIP("203.0.113.10")) || endpoint.Zone != "" {
+		t.Fatalf("domain endpoint should be resolved before start, got %#v", endpoint)
+	}
+}
+
 func TestIPCHandlerSyncRestartsRunningInterface(t *testing.T) {
 	dir := t.TempDir()
 	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
@@ -134,7 +162,8 @@ func TestIPCHandlerDDNSForceUpdate(t *testing.T) {
 		manager:  manager,
 	}
 
-	if _, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestDDNSForceUpdate, Interface: "wg0"}); err != nil {
+	out, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestDDNSForceUpdate, Interface: "wg0"})
+	if err != nil {
 		t.Fatalf("ddns force update failed: %v", err)
 	}
 	if len(manager.updates) != 1 {
@@ -142,6 +171,37 @@ func TestIPCHandlerDDNSForceUpdate(t *testing.T) {
 	}
 	if manager.updates[0].iface != "wg0" || !manager.updates[0].endpoint.IP.Equal(net.ParseIP("203.0.113.10")) {
 		t.Fatalf("unexpected update: %#v", manager.updates[0])
+	}
+	resp, ok := out.(map[string]string)
+	if !ok || !strings.Contains(resp["output"], "endpoint=peer.example.com:51820") || !strings.Contains(resp["output"], "resolved_ip=203.0.113.10") || !strings.Contains(resp["output"], "status=updated") {
+		t.Fatalf("unexpected output: %#v", out)
+	}
+}
+
+func TestIPCHandlerDDNSForceUpdateSkipsStoppedInterface(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteDomainIface(t, filepath.Join(dir, "wg0.conf"), "peer.example.com")
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.ConfigDir = dir
+	cfg.DDNS.Enabled = true
+	manager := &fakeInterfaceManager{statuses: map[string]*wireguard.Status{}}
+	handler := &IPCHandler{
+		cfg:      cfg,
+		resolver: &fakeResolver{ips: map[string][]net.IP{"peer.example.com": {net.ParseIP("203.0.113.10")}}},
+		manager:  manager,
+	}
+
+	out, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestDDNSForceUpdate, Interface: "wg0"})
+	if err != nil {
+		t.Fatalf("ddns force update should return report: %v", err)
+	}
+	if len(manager.updates) != 0 {
+		t.Fatalf("stopped interface should not be updated, got %d updates", len(manager.updates))
+	}
+	resp, ok := out.(map[string]string)
+	if !ok || !strings.Contains(resp["output"], "endpoint=peer.example.com:51820") || !strings.Contains(resp["output"], "resolved_ip=-") || !strings.Contains(resp["output"], "status=skipped: interface not running") {
+		t.Fatalf("unexpected output: %#v", out)
 	}
 }
 

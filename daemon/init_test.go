@@ -47,6 +47,33 @@ func TestRuntimeCloseNil(t *testing.T) {
 	}
 }
 
+func TestWgBinLogDir(t *testing.T) {
+	if got := wgBinLogDir(`C:\ProgramData\wg-quick-win\logs\service.log`); got != `C:\ProgramData\wg-quick-win\logs` {
+		t.Fatalf("unexpected log dir: %s", got)
+	}
+
+	oldProgramData := os.Getenv("PROGRAMDATA")
+	t.Cleanup(func() {
+		_ = os.Setenv("PROGRAMDATA", oldProgramData)
+	})
+	_ = os.Setenv("PROGRAMDATA", `C:\Data`)
+
+	if got := wgBinLogDir(""); got != `C:\Data\wg-quick-win\logs` {
+		t.Fatalf("unexpected default log dir: %s", got)
+	}
+}
+
+func TestServiceLogFileDefaultFollowsConfig(t *testing.T) {
+	got := serviceLogFile(filepath.Join(`C:\opt\bin\wg-quick-win`, "config.toml"), "")
+	want := filepath.Join(`C:\opt\bin\wg-quick-win`, "logs", "service.log")
+	if got != want {
+		t.Fatalf("unexpected default service log file: %s", got)
+	}
+	if got := serviceLogFile("config.toml", "custom.log"); got != "custom.log" {
+		t.Fatalf("explicit log file should win: %s", got)
+	}
+}
+
 func defaultTestGlobalConfig() *wgconfig.GlobalConfig {
 	cfg := wgconfig.DefaultGlobalConfig()
 	cfg.Log.Level = "info"

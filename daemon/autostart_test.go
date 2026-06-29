@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,8 +12,9 @@ import (
 )
 
 type fakeStarter struct {
-	calls map[string]int
-	fail  map[string]int
+	calls   map[string]int
+	fail    map[string]int
+	configs []*wgconfig.InterfaceConfig
 }
 
 func (f *fakeStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
@@ -24,6 +26,7 @@ func (f *fakeStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		f.fail[cfg.Name]--
 		return errors.New("fail once")
 	}
+	f.configs = append(f.configs, cfg)
 	return nil
 }
 
@@ -74,6 +77,26 @@ func TestStartOnBootValidation(t *testing.T) {
 	}
 	if err := StartOnBoot(wgconfig.DefaultGlobalConfig(), nil); err == nil {
 		t.Fatal("nil starter should fail")
+	}
+}
+
+func TestResolvingStarterResolvesDomainEndpoint(t *testing.T) {
+	peer := testPeerKey(t)
+	st := &fakeStarter{}
+	starter := newResolvingStarter(
+		&fakeResolver{ips: map[string][]net.IP{"peer.example.com": {net.ParseIP("203.0.113.10")}}},
+		st,
+	)
+
+	if err := starter.StartInterface(testDDNSInterface("wg0", peer, "peer.example.com", 51820)); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	if len(st.configs) != 1 {
+		t.Fatalf("expected one config, got %d", len(st.configs))
+	}
+	endpoint := st.configs[0].Peers[0].Endpoint
+	if endpoint == nil || !endpoint.IP.Equal(net.ParseIP("203.0.113.10")) || endpoint.Zone != "" {
+		t.Fatalf("domain endpoint should be resolved, got %#v", endpoint)
 	}
 }
 

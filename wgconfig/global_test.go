@@ -15,6 +15,15 @@ func TestDefaultGlobalConfig(t *testing.T) {
 	if cfg.Log.Level != "info" {
 		t.Errorf("Log.Level = %v, want info", cfg.Log.Level)
 	}
+	if !cfg.Service.StopInterfacesOnExit {
+		t.Error("Service.StopInterfacesOnExit should be true by default")
+	}
+	if !cfg.Log.Flush {
+		t.Error("Log.Flush should be true by default")
+	}
+	if cfg.Log.WgBinFlush {
+		t.Error("Log.WgBinFlush should be false by default")
+	}
 
 	if !cfg.DDNS.Enabled {
 		t.Error("DDNS.Enabled should be true by default")
@@ -50,8 +59,13 @@ func TestParseGlobalConfig(t *testing.T) {
 [log]
 level = "debug"
 file = "C:\\ProgramData\\wg-quick-win\\logs\\service.log"
+flush = false
+wgbin_flush = true
 console_level = "info"
 file_level = "debug"
+
+[service]
+stop_interfaces_on_exit = false
 
 [start_on_boot]
 enabled = true
@@ -96,6 +110,15 @@ default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
 	if cfg.Log.File != "C:\\ProgramData\\wg-quick-win\\logs\\service.log" {
 		t.Errorf("Log.File = %v", cfg.Log.File)
 	}
+	if cfg.Log.Flush {
+		t.Error("Log.Flush should be false")
+	}
+	if !cfg.Log.WgBinFlush {
+		t.Error("Log.WgBinFlush should be true")
+	}
+	if cfg.Service.StopInterfacesOnExit {
+		t.Error("Service.StopInterfacesOnExit should be false")
+	}
 
 	// 验证开机启动配置
 	if !cfg.StartOnBoot.Enabled {
@@ -127,7 +150,8 @@ default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
 
 // TestParseGlobalConfigNotExist 测试配置文件不存在的情况
 func TestParseGlobalConfigNotExist(t *testing.T) {
-	cfg, err := ParseGlobalConfig("C:\\nonexistent\\path\\config.toml")
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	cfg, err := ParseGlobalConfig(configPath)
 	if err != nil {
 		t.Fatalf("Expected no error for non-existent file, got: %v", err)
 	}
@@ -138,6 +162,28 @@ func TestParseGlobalConfigNotExist(t *testing.T) {
 	}
 	if cfg.Log.Level != "info" {
 		t.Errorf("Default Log.Level = %v, want info", cfg.Log.Level)
+	}
+	if !cfg.Log.Flush {
+		t.Error("Default Log.Flush should be true")
+	}
+	if cfg.StartOnBoot.ConfigDir != filepath.Join(filepath.Dir(configPath), "interfaces") {
+		t.Fatalf("default config dir should follow config path, got %s", cfg.StartOnBoot.ConfigDir)
+	}
+}
+
+func TestParseGlobalConfigDefaultConfigDirFollowsConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("[log]\nlevel = \"info\"\n"), 0644); err != nil {
+		t.Fatalf("write config failed: %v", err)
+	}
+
+	cfg, err := ParseGlobalConfig(configPath)
+	if err != nil {
+		t.Fatalf("parse config failed: %v", err)
+	}
+	if cfg.StartOnBoot.ConfigDir != filepath.Join(dir, "interfaces") {
+		t.Fatalf("default config dir should follow config path, got %s", cfg.StartOnBoot.ConfigDir)
 	}
 }
 

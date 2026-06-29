@@ -11,6 +11,9 @@ import (
 
 // GlobalConfig 全局配置
 type GlobalConfig struct {
+	// Service 服务生命周期配置
+	Service ServiceConfig `toml:"service"`
+
 	// Log 日志配置
 	Log LogConfig `toml:"log"`
 
@@ -27,6 +30,12 @@ type GlobalConfig struct {
 	WireGuard WireGuardConfig `toml:"wireguard"`
 }
 
+// ServiceConfig 服务生命周期配置
+type ServiceConfig struct {
+	// StopInterfacesOnExit 服务退出时是否关闭已启动接口
+	StopInterfacesOnExit bool `toml:"stop_interfaces_on_exit"`
+}
+
 // LogConfig 日志配置
 type LogConfig struct {
 	// Level 日志级别
@@ -34,6 +43,12 @@ type LogConfig struct {
 
 	// File 日志文件路径
 	File string `toml:"file"`
+
+	// Flush 是否在关键服务日志写入后立即刷新到磁盘
+	Flush bool `toml:"flush"`
+
+	// WgBinFlush 是否在 WgBin 子进程日志写入后立即刷新到磁盘
+	WgBinFlush bool `toml:"wgbin_flush"`
 
 	// ConsoleLevel 控制台日志级别（可选）
 	ConsoleLevel string `toml:"console_level"`
@@ -235,8 +250,13 @@ type WireGuardConfig struct {
 // DefaultGlobalConfig 返回默认全局配置
 func DefaultGlobalConfig() *GlobalConfig {
 	return &GlobalConfig{
+		Service: ServiceConfig{
+			StopInterfacesOnExit: true,
+		},
 		Log: LogConfig{
-			Level: "info",
+			Level:      "info",
+			Flush:      true,
+			WgBinFlush: false,
 		},
 		StartOnBoot: AutoStartConfig{
 			Enabled:   false,
@@ -289,6 +309,7 @@ func DefaultGlobalConfig() *GlobalConfig {
 // ParseGlobalConfig 解析全局配置文件
 func ParseGlobalConfig(path string) (*GlobalConfig, error) {
 	cfg := DefaultGlobalConfig()
+	cfg.StartOnBoot.ConfigDir = defaultConfigDirForConfig(path)
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -305,9 +326,8 @@ func ParseGlobalConfig(path string) (*GlobalConfig, error) {
 
 	// 后处理：设置默认值
 	if cfg.StartOnBoot.ConfigDir == "" {
-		cfg.StartOnBoot.ConfigDir = getDefaultConfigDir()
+		cfg.StartOnBoot.ConfigDir = defaultConfigDirForConfig(path)
 	}
-
 	return cfg, nil
 }
 
@@ -338,6 +358,13 @@ func getDefaultConfigDir() string {
 		programData = `C:\ProgramData`
 	}
 	return filepath.Join(programData, "wg-quick-win", "interfaces")
+}
+
+func defaultConfigDirForConfig(path string) string {
+	if path == "" {
+		return "interfaces"
+	}
+	return filepath.Join(filepath.Dir(path), "interfaces")
 }
 
 // ShouldStartOnBoot 检查接口是否应该在开机时启动

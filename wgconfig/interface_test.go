@@ -94,6 +94,9 @@ AllowedIPs = 192.168.0.0/16, 10.0.0.0/8
 	if len(cfg.Address) != 3 {
 		t.Errorf("Address count = %v, want 3", len(cfg.Address))
 	}
+	if len(cfg.Address) > 0 && !cfg.Address[0].IP.Equal(net.ParseIP("10.0.0.1")) {
+		t.Errorf("Address[0].IP = %v, want 10.0.0.1", cfg.Address[0].IP)
+	}
 
 	// 验证 DNS
 	if len(cfg.DNS) != 2 {

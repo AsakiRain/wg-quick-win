@@ -45,6 +45,16 @@ func currentExe() (string, error) {
 
 // Install 注册 Windows 服务。
 func Install(configPath string) error {
+	return InstallWithOptions(configPath, InstallOptions{})
+}
+
+// InstallOptions 控制服务安装参数。
+type InstallOptions struct {
+	AllowInteractiveIPC bool
+}
+
+// InstallWithOptions 注册 Windows 服务。
+func InstallWithOptions(configPath string, opts InstallOptions) error {
 	installed, err := IsInstalled()
 	if err != nil {
 		return err
@@ -58,7 +68,11 @@ func Install(configPath string) error {
 		return fmt.Errorf("resolve executable failed: %w", err)
 	}
 
-	binPath := fmt.Sprintf("\"%s\" service --config \"%s\"", exe, configPath)
+	extra := ""
+	if opts.AllowInteractiveIPC {
+		extra = " --allow-interactive-ipc"
+	}
+	binPath := fmt.Sprintf("\"%s\" service --config \"%s\"%s", exe, configPath, extra)
 	_, err = run("sc.exe", "create", serviceName, "binPath=", binPath, "start=", "auto", "DisplayName=", "wg-quick-win")
 	if err != nil {
 		return err
@@ -87,6 +101,18 @@ func Uninstall() error {
 		return err
 	}
 	return nil
+}
+
+// StartService 启动 Windows 服务。
+func StartService() error {
+	_, err := run("sc.exe", "start", serviceName)
+	return err
+}
+
+// StopService 停止 Windows 服务。
+func StopService() error {
+	_, err := run("sc.exe", "stop", serviceName)
+	return err
 }
 
 // IsInstalled 检查服务是否已安装。

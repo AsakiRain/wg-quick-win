@@ -87,3 +87,26 @@ func TestInstallAndUninstall(t *testing.T) {
 		t.Fatal("expected runner calls")
 	}
 }
+
+func TestStartAndStopService(t *testing.T) {
+	f := &fakeRunner{outputs: map[string][]byte{}, errors: map[string]error{}}
+
+	useRunner(f, func() {
+		if err := StartService(); err != nil {
+			t.Fatalf("StartService error: %v", err)
+		}
+		if err := StopService(); err != nil {
+			t.Fatalf("StopService error: %v", err)
+		}
+	})
+
+	if len(f.calls) != 2 {
+		t.Fatalf("expected two runner calls, got %d", len(f.calls))
+	}
+	if strings.Join(f.calls[0], " ") != "sc.exe start "+serviceName {
+		t.Fatalf("unexpected start call: %#v", f.calls[0])
+	}
+	if strings.Join(f.calls[1], " ") != "sc.exe stop "+serviceName {
+		t.Fatalf("unexpected stop call: %#v", f.calls[1])
+	}
+}

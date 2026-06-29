@@ -5,7 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +28,37 @@ type Status struct {
 type ifaceHooks struct {
 	preDown  []string
 	postDown []string
+	routes   []string
+}
+
+type networkConfigurator interface {
+	SetIPAddress(iface, ip, mask string) error
+	SetMTU(iface string, mtu int) error
+	AddRoute(dest, iface string, metric int) error
+	DeleteRoute(dest, iface string) error
+	SetDNS(iface string, dns []net.IP) error
+}
+
+type netshConfigurator struct{}
+
+func (netshConfigurator) SetIPAddress(iface, ip, mask string) error {
+	return SetIPAddress(iface, ip, mask)
+}
+
+func (netshConfigurator) SetMTU(iface string, mtu int) error {
+	return SetMTU(iface, mtu)
+}
+
+func (netshConfigurator) AddRoute(dest, iface string, metric int) error {
+	return AddRoute(dest, iface, metric)
+}
+
+func (netshConfigurator) DeleteRoute(dest, iface string) error {
+	return DeleteRoute(dest, iface)
+}
+
+func (netshConfigurator) SetDNS(iface string, dns []net.IP) error {
+	return SetDNS(iface, dns)
 }
 
 // WgBinManager 管理多个 WireGuard 用户态实例。
@@ -32,8 +68,34 @@ type WgBinManager struct {
 	hooks       map[string]ifaceHooks
 	defaultBin  string
 	configDir   string
+	logDir      string
+	logFlush    bool
+	discoverWG  bool
 	newInstance func(name, bin string) *WgBinInstance
 	newUAPI     func(iface string) (*UAPIClient, error)
+	netcfg      networkConfigurator
+	wgTool      string
+}
+
+// SetLogDir sets the directory used for per-interface WgBin stdout/stderr logs.
+func (m *WgBinManager) SetLogDir(dir string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logDir = dir
+}
+
+// SetLogFlush controls whether per-interface WgBin logs are flushed after each write.
+func (m *WgBinManager) SetLogFlush(flush bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logFlush = flush
+}
+
+// SetDiscoverExisting controls whether wg.exe-listed interfaces are included in status/control.
+func (m *WgBinManager) SetDiscoverExisting(discover bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.discoverWG = discover
 }
 
 // NewWgBinManager 创建管理器。
@@ -45,6 +107,8 @@ func NewWgBinManager(defaultBin, configDir string) *WgBinManager {
 		configDir:   configDir,
 		newInstance: NewWgBinInstance,
 		newUAPI:     NewUAPIClient,
+		netcfg:      netshConfigurator{},
+		wgTool:      "wg.exe",
 	}
 }
 
@@ -71,6 +135,10 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		return fmt.Errorf("interface %s already running", cfg.Name)
 	}
 	inst := m.newInstance(cfg.Name, bin)
+	if m.logDir != "" {
+		inst.LogFile = filepath.Join(m.logDir, cfg.Name+".log")
+	}
+	inst.LogFlush = m.logFlush
 	m.instances[cfg.Name] = inst
 	m.hooks[cfg.Name] = ifaceHooks{preDown: append([]string{}, cfg.PreDown...), postDown: append([]string{}, cfg.PostDown...)}
 	m.mu.Unlock()
@@ -85,19 +153,24 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		return err
 	}
 
-	uapi, err := m.newUAPI(cfg.Name)
+	if err := m.applyWireGuardConfig(cfg, 5*time.Second); err != nil {
+		_ = inst.Stop(2 * time.Second)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+
+	routes, err := m.configureNetwork(cfg)
 	if err != nil {
 		_ = inst.Stop(2 * time.Second)
 		m.cleanupInstance(cfg.Name)
 		return err
 	}
-	defer uapi.Close()
-
-	if err := uapi.SetConfig(interfaceToWGConfig(cfg)); err != nil {
-		_ = inst.Stop(2 * time.Second)
-		m.cleanupInstance(cfg.Name)
-		return err
+	m.mu.Lock()
+	if h, ok := m.hooks[cfg.Name]; ok {
+		h.routes = routes
+		m.hooks[cfg.Name] = h
 	}
+	m.mu.Unlock()
 
 	if err := ExecuteHook(cfg.PostUp, cfg.Name); err != nil {
 		_ = inst.Stop(2 * time.Second)
@@ -119,6 +192,254 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	return nil
 }
 
+func (m *WgBinManager) applyWireGuardConfig(cfg *wgconfig.InterfaceConfig, timeout time.Duration) error {
+	if cfg.HasDomainEndpoint() {
+		return fmt.Errorf("domain endpoints must be resolved before starting interface %s", cfg.Name)
+	}
+
+	uapi, err := m.connectUAPI(cfg.Name, timeout)
+	if err == nil {
+		defer uapi.Close()
+		if err := setConfigWithRetry(uapi, interfaceToWGConfig(cfg), timeout); err == nil {
+			return nil
+		}
+	}
+	return m.setConfWithWGToolRetry(cfg, timeout)
+}
+
+func (m *WgBinManager) setConfWithWGToolRetry(cfg *wgconfig.InterfaceConfig, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		err := m.setConfWithWGTool(cfg)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (m *WgBinManager) setConfWithWGTool(cfg *wgconfig.InterfaceConfig) error {
+	tool, err := resolveWGTool(m.wgTool)
+	if err != nil {
+		return fmt.Errorf("wg tool %q not found: %w", m.wgTool, err)
+	}
+
+	dir, err := os.MkdirTemp("", "wg-quick-win-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	path := filepath.Join(dir, cfg.Name+".conf")
+	if err := os.WriteFile(path, []byte(formatWGSetConf(cfg)), 0600); err != nil {
+		return err
+	}
+
+	out, err := exec.Command(tool, "setconf", cfg.Name, path).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("wg setconf failed: %w: %s", err, msg)
+		}
+		return fmt.Errorf("wg setconf failed: %w", err)
+	}
+	return nil
+}
+
+func resolveWGTool(tool string) (string, error) {
+	if filepath.IsAbs(tool) || strings.ContainsAny(tool, `\/`) {
+		return resolveExecutable(tool)
+	}
+	if found, err := exec.LookPath(tool); err == nil {
+		return found, nil
+	}
+	candidates := []string{
+		filepath.Join(os.Getenv("ProgramFiles"), "WireGuard", tool),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), "WireGuard", tool),
+	}
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%s not found", tool)
+}
+
+// RunWGTool runs wg.exe with the provided raw arguments and returns combined output.
+func RunWGTool(tool string, args []string) (string, error) {
+	if tool == "" {
+		tool = "wg.exe"
+	}
+	resolved, err := resolveWGTool(tool)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.Command(resolved, args...)
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	if err != nil {
+		msg := strings.TrimSpace(text)
+		if msg != "" {
+			return text, fmt.Errorf("wg %v failed: %w: %s", args, err, msg)
+		}
+		return text, fmt.Errorf("wg %v failed: %w", args, err)
+	}
+	return text, nil
+}
+
+func listWGToolInterfaces(tool string) ([]string, error) {
+	out, err := RunWGTool(tool, []string{"show", "interfaces"})
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(out), nil
+}
+
+func formatWGSetConf(cfg *wgconfig.InterfaceConfig) string {
+	var b strings.Builder
+	b.WriteString("[Interface]\n")
+	b.WriteString("PrivateKey = ")
+	b.WriteString(cfg.PrivateKey.String())
+	b.WriteString("\n\n")
+	for _, p := range cfg.Peers {
+		b.WriteString("[Peer]\n")
+		b.WriteString("PublicKey = ")
+		b.WriteString(p.PublicKey.String())
+		b.WriteString("\n")
+		if p.PresharedKey != nil {
+			b.WriteString("PresharedKey = ")
+			b.WriteString(p.PresharedKey.String())
+			b.WriteString("\n")
+		}
+		if p.Endpoint != nil {
+			b.WriteString("Endpoint = ")
+			b.WriteString(formatEndpoint(p.Endpoint))
+			b.WriteString("\n")
+		}
+		if len(p.AllowedIPs) > 0 {
+			b.WriteString("AllowedIPs = ")
+			for i, allowed := range p.AllowedIPs {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(allowed.String())
+			}
+			b.WriteString("\n")
+		}
+		if p.Keepalive > 0 {
+			b.WriteString("PersistentKeepalive = ")
+			b.WriteString(fmt.Sprintf("%d", int(p.Keepalive.Seconds())))
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func formatEndpoint(endpoint *net.UDPAddr) string {
+	if endpoint == nil {
+		return ""
+	}
+	if endpoint.Zone != "" && endpoint.IP.Equal(net.IPv4zero) {
+		return net.JoinHostPort(endpoint.Zone, fmt.Sprintf("%d", endpoint.Port))
+	}
+	return endpoint.String()
+}
+
+func setConfigWithRetry(uapi *UAPIClient, cfg *wgtypes.Config, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		err := uapi.SetConfig(cfg)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (m *WgBinManager) connectUAPI(iface string, timeout time.Duration) (*UAPIClient, error) {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		uapi, err := m.newUAPI(iface)
+		if err == nil {
+			return uapi, nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (m *WgBinManager) configureNetwork(cfg *wgconfig.InterfaceConfig) ([]string, error) {
+	if m.netcfg == nil || cfg == nil {
+		return nil, nil
+	}
+
+	for _, addr := range cfg.Address {
+		ip := addr.IP
+		if ip4 := ip.To4(); ip4 != nil {
+			mask := net.IP(addr.Mask).String()
+			if err := m.netcfg.SetIPAddress(cfg.Name, ip4.String(), mask); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if cfg.MTU > 0 {
+		if err := m.netcfg.SetMTU(cfg.Name, cfg.MTU); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(cfg.DNS) > 0 {
+		var dns4 []net.IP
+		for _, ip := range cfg.DNS {
+			if ip4 := ip.To4(); ip4 != nil {
+				dns4 = append(dns4, ip4)
+			}
+		}
+		if len(dns4) > 0 {
+			if err := m.netcfg.SetDNS(cfg.Name, dns4); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if cfg.Table != nil && *cfg.Table == 0 {
+		return nil, nil
+	}
+	var routes []string
+	for _, peer := range cfg.Peers {
+		for _, allowed := range peer.AllowedIPs {
+			if allowed.IP.To4() == nil {
+				continue
+			}
+			dest := allowed.String()
+			if err := m.netcfg.AddRoute(dest, cfg.Name, 0); err != nil {
+				return nil, err
+			}
+			routes = append(routes, dest)
+		}
+	}
+	return routes, nil
+}
+
 // StopInterface 停止指定接口。
 func (m *WgBinManager) StopInterface(name string) error {
 	m.mu.RLock()
@@ -126,11 +447,16 @@ func (m *WgBinManager) StopInterface(name string) error {
 	h := m.hooks[name]
 	m.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("interface %s not found", name)
+		return m.stopDiscoveredInterface(name)
 	}
 
 	if err := ExecuteHook(h.preDown, name); err != nil {
 		return err
+	}
+	for _, route := range h.routes {
+		if m.netcfg != nil {
+			_ = m.netcfg.DeleteRoute(route, name)
+		}
 	}
 	if err := inst.Stop(5 * time.Second); err != nil {
 		return err
@@ -140,6 +466,81 @@ func (m *WgBinManager) StopInterface(name string) error {
 	}
 
 	m.cleanupInstance(name)
+	return nil
+}
+
+func (m *WgBinManager) stopDiscoveredInterface(name string) error {
+	if !m.shouldDiscoverExisting() || !m.wgToolInterfaceExists(name) {
+		return fmt.Errorf("interface %s not found", name)
+	}
+
+	h := ifaceHooks{}
+	if m.configDir != "" {
+		if cfg, err := wgconfig.ParseInterfaceConfig(filepath.Join(m.configDir, name+".conf")); err == nil {
+			cfg.Name = name
+			h.preDown = append([]string(nil), cfg.PreDown...)
+			h.postDown = append([]string(nil), cfg.PostDown...)
+			for _, peer := range cfg.Peers {
+				for _, allowed := range peer.AllowedIPs {
+					if allowed.IP.To4() != nil {
+						h.routes = append(h.routes, allowed.String())
+					}
+				}
+			}
+			if cfg.Table != nil && *cfg.Table == 0 {
+				h.routes = nil
+			}
+		}
+	}
+
+	if err := ExecuteHook(h.preDown, name); err != nil {
+		return err
+	}
+	for _, route := range h.routes {
+		if m.netcfg != nil {
+			_ = m.netcfg.DeleteRoute(route, name)
+		}
+	}
+	if err := stopInterfaceProcessByName(name); err != nil {
+		return err
+	}
+	if err := ExecuteHook(h.postDown, name); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *WgBinManager) wgToolInterfaceExists(name string) bool {
+	ifaces, err := listWGToolInterfaces(m.wgTool)
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface == name {
+			return true
+		}
+	}
+	return false
+}
+
+func stopInterfaceProcessByName(name string) error {
+	if runtime.GOOS != "windows" {
+		return fmt.Errorf("stopping discovered interface %s is only supported on Windows", name)
+	}
+	script := `$iface=$env:WG_QUICK_WIN_IFACE;` +
+		`$procs=Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($iface) -and ($_.Name -ieq 'wireguard-mix.exe' -or $_.Name -ieq 'wireguard.exe') };` +
+		`if (-not $procs) { exit 2 };` +
+		`$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`
+	cmd := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd.Env = append(os.Environ(), "WG_QUICK_WIN_IFACE="+name)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("stop discovered interface %s failed: %w: %s", name, err, msg)
+		}
+		return fmt.Errorf("stop discovered interface %s failed: %w", name, err)
+	}
 	return nil
 }
 
@@ -155,15 +556,25 @@ func (m *WgBinManager) GetStatus(name string) (*Status, error) {
 	m.mu.RLock()
 	inst, ok := m.instances[name]
 	m.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("interface %s not found", name)
+	if ok {
+		return &Status{
+			Name:    name,
+			Running: inst.IsRunning(),
+			WgBin:   inst.BinPath,
+		}, nil
 	}
 
-	return &Status{
-		Name:    name,
-		Running: inst.IsRunning(),
-		WgBin:   inst.BinPath,
-	}, nil
+	if m.shouldDiscoverExisting() {
+		ifaces, err := listWGToolInterfaces(m.wgTool)
+		if err == nil {
+			for _, iface := range ifaces {
+				if iface == name {
+					return &Status{Name: name, Running: true, WgBin: m.defaultBin}, nil
+				}
+			}
+		}
+	}
+	return nil, fmt.Errorf("interface %s not found", name)
 }
 
 // UpdatePeerEndpoint 更新运行中接口的单个 Peer endpoint。
@@ -175,10 +586,7 @@ func (m *WgBinManager) UpdatePeerEndpoint(iface string, peer wgtypes.Key, endpoi
 		return errors.New("endpoint is required")
 	}
 
-	m.mu.RLock()
-	_, ok := m.instances[iface]
-	m.mu.RUnlock()
-	if !ok {
+	if !m.interfaceKnown(iface) {
 		return fmt.Errorf("interface %s not found", iface)
 	}
 
@@ -197,16 +605,81 @@ func (m *WgBinManager) UpdatePeerEndpoint(iface string, peer wgtypes.Key, endpoi
 	})
 }
 
+// GetPeerEndpoint returns the current runtime endpoint for a peer.
+func (m *WgBinManager) GetPeerEndpoint(iface string, peer wgtypes.Key) (*net.UDPAddr, error) {
+	if iface == "" {
+		return nil, errors.New("interface name is required")
+	}
+
+	if !m.interfaceKnown(iface) {
+		return nil, fmt.Errorf("interface %s not found", iface)
+	}
+
+	uapi, err := m.newUAPI(iface)
+	if err != nil {
+		return nil, err
+	}
+	defer uapi.Close()
+
+	dev, err := uapi.GetDevice()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range dev.Peers {
+		if p.PublicKey == peer {
+			if p.Endpoint == nil {
+				return nil, fmt.Errorf("peer %s has no endpoint", peer.String())
+			}
+			endpoint := *p.Endpoint
+			return &endpoint, nil
+		}
+	}
+	return nil, fmt.Errorf("peer %s not found on interface %s", peer.String(), iface)
+}
+
+func (m *WgBinManager) interfaceKnown(iface string) bool {
+	m.mu.RLock()
+	_, ok := m.instances[iface]
+	m.mu.RUnlock()
+	if ok {
+		return true
+	}
+	if !m.shouldDiscoverExisting() {
+		return false
+	}
+	return m.wgToolInterfaceExists(iface)
+}
+
 // ListInterfaces 列出当前实例名。
 func (m *WgBinManager) ListInterfaces() []string {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]string, 0, len(m.instances))
+	outSet := make(map[string]bool, len(m.instances))
 	for name := range m.instances {
+		outSet[name] = true
+	}
+	m.mu.RUnlock()
+
+	if m.shouldDiscoverExisting() {
+		ifaces, err := listWGToolInterfaces(m.wgTool)
+		if err == nil {
+			for _, name := range ifaces {
+				outSet[name] = true
+			}
+		}
+	}
+
+	out := make([]string, 0, len(outSet))
+	for name := range outSet {
 		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out
+}
+
+func (m *WgBinManager) shouldDiscoverExisting() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.discoverWG
 }
 
 // StopAll 停止全部实例。

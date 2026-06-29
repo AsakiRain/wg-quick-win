@@ -3,6 +3,8 @@ package daemon
 import (
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 
 	"github.com/AsakiRain/logger-go"
 	"github.com/wg-quick-win/wg-quick-win/ipc"
@@ -15,23 +17,39 @@ import (
 type Runtime struct {
 	Config         *wgconfig.GlobalConfig
 	Logger         *logger.Logger
+	LogFlush       bool
 	WgManager      *wireguard.WgBinManager
 	Resolver       resolver.Resolver
 	ConfigPath     string
 	NewIPCListener func() (net.Listener, error)
 }
 
+// RuntimeOptions 控制运行时初始化中不应来自普通配置文件的选项。
+type RuntimeOptions struct {
+	AllowInteractiveIPC bool
+}
+
 // InitFromConfigPath 加载配置并初始化运行时依赖。
 func InitFromConfigPath(configPath string) (*Runtime, error) {
+	return InitFromConfigPathWithOptions(configPath, RuntimeOptions{})
+}
+
+// InitFromConfigPathWithOptions 加载配置并初始化运行时依赖。
+func InitFromConfigPathWithOptions(configPath string, opts RuntimeOptions) (*Runtime, error) {
 	cfg, err := wgconfig.ParseGlobalConfig(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("parse global config failed: %w", err)
 	}
-	return InitWithConfig(configPath, cfg)
+	return InitWithConfigWithOptions(configPath, cfg, opts)
 }
 
 // InitWithConfig 使用给定配置初始化运行时依赖（便于测试）。
 func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, error) {
+	return InitWithConfigWithOptions(configPath, cfg, RuntimeOptions{})
+}
+
+// InitWithConfigWithOptions 使用给定配置和安全选项初始化运行时依赖。
+func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, opts RuntimeOptions) (*Runtime, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config is nil")
 	}
@@ -39,7 +57,7 @@ func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, er
 	logCfg := logger.Config{
 		ConsoleLevel: cfg.Log.ConsoleLevel,
 		FileLevel:    cfg.Log.FileLevel,
-		LogFile:      cfg.Log.File,
+		LogFile:      serviceLogFile(configPath, cfg.Log.File),
 		DefaultTag:   "wg-quick-win",
 	}
 
@@ -59,6 +77,8 @@ func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, er
 	}
 
 	lg := logger.New(logCfg)
+	lg.Infof("initializing runtime config=%s interactive_ipc=%v", configPath, opts.AllowInteractiveIPC)
+	syncLogger(lg, cfg.Log.Flush)
 
 	resCfg := resolver.ResolverConfig{
 		DefaultResolver: cfg.EnhancedDNS.DefaultResolver,
@@ -92,17 +112,50 @@ func InitWithConfig(configPath string, cfg *wgconfig.GlobalConfig) (*Runtime, er
 	}
 
 	mgr := wireguard.NewWgBinManager(cfg.WireGuard.DefaultBin, cfg.StartOnBoot.ConfigDir)
+	mgr.SetLogDir(wgBinLogDir(logCfg.LogFile))
+	mgr.SetLogFlush(cfg.Log.WgBinFlush)
+	mgr.SetDiscoverExisting(true)
+	lg.Infof("runtime initialized config_dir=%s default_wgbin=%s", cfg.StartOnBoot.ConfigDir, cfg.WireGuard.DefaultBin)
+	syncLogger(lg, cfg.Log.Flush)
 
 	return &Runtime{
 		Config:     cfg,
 		Logger:     lg,
+		LogFlush:   cfg.Log.Flush,
 		WgManager:  mgr,
 		Resolver:   res,
 		ConfigPath: configPath,
 		NewIPCListener: func() (net.Listener, error) {
-			return ipc.ListenNamedPipe("")
+			return ipc.ListenNamedPipeWithOptions("", opts.AllowInteractiveIPC)
 		},
 	}, nil
+}
+
+func wgBinLogDir(logFile string) string {
+	if logFile != "" {
+		return filepath.Dir(logFile)
+	}
+	programData := os.Getenv("PROGRAMDATA")
+	if programData == "" {
+		programData = `C:\ProgramData`
+	}
+	return filepath.Join(programData, "wg-quick-win", "logs")
+}
+
+func serviceLogFile(configPath, logFile string) string {
+	if logFile != "" {
+		return logFile
+	}
+	if configPath == "" {
+		return filepath.Join("logs", "service.log")
+	}
+	return filepath.Join(filepath.Dir(configPath), "logs", "service.log")
+}
+
+func syncLogger(lg *logger.Logger, flush bool) {
+	if flush && lg != nil {
+		_ = lg.Sync()
+	}
 }
 
 // Close 释放运行时资源。
@@ -111,7 +164,9 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	if r.WgManager != nil {
-		r.WgManager.StopAll()
+		if r.Config == nil || r.Config.Service.StopInterfacesOnExit {
+			r.WgManager.StopAll()
+		}
 	}
 	if r.Logger != nil {
 		return r.Logger.Close()

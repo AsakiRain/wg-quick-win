@@ -174,18 +174,21 @@ func parseInterfaceLine(cfg *InterfaceConfig, key, value string) error {
 		addrs := strings.Split(value, ",")
 		for _, addr := range addrs {
 			addr = strings.TrimSpace(addr)
-			_, ipnet, err := net.ParseCIDR(addr)
+			ip, ipnet, err := net.ParseCIDR(addr)
 			if err != nil {
 				// 尝试添加/32 掩码
 				if ip := net.ParseIP(addr); ip != nil {
-					_, ipnet, err = net.ParseCIDR(addr + "/32")
+					parsedIP, parsedNet, err := net.ParseCIDR(addr + "/32")
 					if err != nil {
 						return fmt.Errorf("invalid Address: %s", addr)
 					}
+					ip = parsedIP
+					ipnet = parsedNet
 				} else {
 					return fmt.Errorf("invalid Address: %s", addr)
 				}
 			}
+			ipnet.IP = ip
 			cfg.Address = append(cfg.Address, *ipnet)
 		}
 

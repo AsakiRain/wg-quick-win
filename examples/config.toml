@@ -1,0 +1,58 @@
+[service]
+stop_interfaces_on_exit = true
+
+[log]
+level = "info"
+file = "C:\\opt\\bin\\wg-quick-win\\logs\\service.log"
+flush = true
+wgbin_flush = false
+
+[start_on_boot]
+enabled = false
+config_dir = "C:\\opt\\bin\\wg-quick-win\\interfaces"
+skip_ifaces = []
+only_ifaces = []
+
+[ddns]
+enabled = true
+interval = 60
+handshake_max = 150
+skip_ifaces = []
+only_ifaces = []
+
+[enhanced_dns]
+default_resolver = "system"
+
+[enhanced_dns.socks5]
+enabled = false
+address = "127.0.0.1:1080"
+resolve_type = "socks5h"
+timeout = 10
+
+[enhanced_dns.http]
+enabled = false
+address = "http://127.0.0.1:7890"
+timeout = 10
+
+[enhanced_dns.dot]
+enabled = false
+servers = ["dns.google:853", "cloudflare-dns.com:853"]
+timeout = 10
+
+[enhanced_dns.doh]
+enabled = true
+endpoints = ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"]
+timeout = 10
+user_agent = "wg-quick-win/1.0"
+
+[enhanced_dns.cache]
+enabled = true
+max_entries = 1000
+default_ttl = 300
+max_ttl = 3600
+min_ttl = 60
+
+[wireguard]
+MTU = 1420
+random_port = true
+default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
