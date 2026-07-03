@@ -1,27 +1,21 @@
 # wg-quick-win
 
-Windows service + CLI implementation of `wg-quick` with per-interface WgBin, DDNS endpoint refresh, enhanced DNS resolvers, and NamedPipe IPC.
+`wg-quick-win` 是一个面向 Windows 的 `wg-quick` 风格服务和命令行工具。它通过 Windows 服务管理 WireGuard / wireguard-mix 接口，支持按接口启动 WgBin、DDNS endpoint 刷新、增强 DNS 解析器，以及 NamedPipe IPC。
 
-## Status
+English documentation: [README.en.md](README.en.md)
 
-This repository is ready for Windows release validation. Unit tests pass with:
-
-```powershell
-go test ./...
-```
-
-## Build
+## 构建
 
 ```powershell
-go build -o C:\opt\bin\wg-quick-win\wg-quick-win.exe .\cmd\wg-quick-win
+go build -o C:\path\to\installation\wg-quick-win.exe .\cmd\wg-quick-win
 ```
 
-## Configuration
+## 配置
 
-By default, `wg-quick-win.exe` reads files from its own directory. A typical install layout is:
+默认情况下，`wg-quick-win.exe` 会从可执行文件所在目录读取配置。推荐安装布局如下：
 
 ```text
-C:\opt\bin\wg-quick-win\
+C:\path\to\installation\
   wg-quick-win.exe
   config.toml
   interfaces\
@@ -29,25 +23,38 @@ C:\opt\bin\wg-quick-win\
   logs\
 ```
 
-Default paths when no `--config` is provided:
+不传 `--config` 时的默认路径：
 
 ```text
 config:     <exe-dir>\config.toml
-interfaces: <config-dir>\interfaces
+interfaces: <配置文件所在目录>\interfaces
 ```
 
-Example files are in:
+也就是说，如果程序位于 `C:\opt\bin\wg-quick-win\wg-quick-win.exe`，且没有传 `--config`，它会读取 `C:\opt\bin\wg-quick-win\config.toml`；接口配置目录则默认为 `C:\opt\bin\wg-quick-win\interfaces`。
+
+DNS resolver 通过 `[enhanced_dns].default_resolver` 选择，可选值：
+
+```toml
+[enhanced_dns]
+default_resolver = "system" # 可选：system, doh, dot
+```
+
+`socks5` 和 `http` 不是 resolver 名称，不能填到 `default_resolver`；它们只在选择 `doh` 或 `dot` 时作为传输代理使用。
+
+示例文件位于：
 
 - `examples/config.toml`
 - `examples/interfaces/wg0.conf`
 
-By default, service logs are written to the configured `[log].file` path and flushed immediately for easier debugging. WgBin stdout/stderr is redirected to the same directory as `%interface%.log`; set `[log].wgbin_flush = true` only when you need immediate WgBin log flushes.
+服务日志默认写入 `[log].file` 配置的路径，并且立即 flush，方便调试。WgBin 的 stdout/stderr 会重定向到同一日志目录下的 `%interface%.log`；只有在需要 WgBin 日志也立即落盘时，才需要设置 `[log].wgbin_flush = true`。
 
-Service shutdown defaults to closing interfaces started through wg-quick-win. Set `[service].stop_interfaces_on_exit = false` to leave WgBin interfaces running when the service stops; on the next start, wg-quick-win discovers existing interfaces through `wg.exe show interfaces` for status and DDNS control.
+服务停止时默认会关闭由 wg-quick-win 启动的接口。如果希望停止服务时保留接口运行，可设置 `[service].stop_interfaces_on_exit = false`；下次服务启动后，wg-quick-win 会通过 `wg.exe show interfaces` 发现已有接口，并继续管理状态和 DDNS。
 
-Domain peer endpoints are resolved by wg-quick-win before configuration, using the configured resolver stack (`system`, SOCKS5, HTTP proxy, DoT, DoH, and cache). `ddns-update` prints the configured endpoint, resolved IP, and whether the running endpoint was updated, unchanged, skipped, or failed.
+peer endpoint 中的域名会先由 wg-quick-win 解析，再写入 WireGuard 配置。解析器支持 `system`、DoT、DoH 和缓存；SOCKS5/HTTP 只作为 DoT/DoH 的传输代理，不作为普通 DNS resolver。`ddns-update` 会输出配置中的 endpoint、解析到的 IP，以及当前运行接口是否已更新、未变化、跳过或失败。
 
-## Commands
+当 `default_resolver` 选择 `dot` 或 `doh` 时，如果 `[enhanced_dns.socks5]` 或 `[enhanced_dns.http]` 已启用，DoT/DoH 请求会通过该代理访问；两者同时启用时优先使用 SOCKS5。
+
+## 常用命令
 
 ```powershell
 wg-quick-win help
@@ -57,51 +64,18 @@ wg-quick-win status
 wg-quick-win list
 wg-quick-win up wg0
 wg-quick-win sync wg0
-wg-quick-win ddns-update wg0
-wg-quick-win wg show wg0
+wg-quick-win ddns-update <wg0>
+wg-quick-win wg <show wg0>
 wg-quick-win down wg0
 wg-quick-win stop-service
 wg-quick-win uninstall
 ```
 
-`up`, `down`, `status`, `sync`, and `ddns-update` talk to the Windows service through `\\.\pipe\wg-quick-win`.
+`up`、`down`、`status`、`sync` 和 `ddns-update` 会通过 `\\.\pipe\wg-quick-win` 与 Windows 服务通信。
 
-By default the IPC pipe is restricted to elevated Administrators and LocalSystem. If you install with `--allow-interactive-ipc`, that choice is stored in the Windows service `binPath`, not in the editable TOML config. This makes non-elevated interactive CLI use possible after an Administrator explicitly opts in during service installation.
+默认情况下，IPC 管道只允许提升权限后的 Administrators 和 LocalSystem 访问。如果安装时传入 `--allow-interactive-ipc`，这个选择会写入 Windows 服务的 `binPath`，而不是写进可被普通用户修改的 TOML 配置。这样管理员可以显式允许未提权的交互式 CLI 使用 IPC。
 
-## Integration Test Checklist
-
-1. Build and copy the binary:
-
-   ```powershell
-   New-Item -ItemType Directory -Force C:\opt\bin\wg-quick-win\interfaces
-   go build -o C:\opt\bin\wg-quick-win\wg-quick-win.exe .\cmd\wg-quick-win
-   ```
-
-2. Copy or adapt the example config:
-
-   ```powershell
-   Copy-Item .\examples\config.toml C:\opt\bin\wg-quick-win\config.toml
-   Copy-Item .\examples\interfaces\wg0.conf C:\opt\bin\wg-quick-win\interfaces\wg0.conf
-   ```
-
-3. Edit `wg0.conf` with real keys, endpoint, `AllowedIPs`, and `WgBin`.
-
-4. Run PowerShell as Administrator and install the service:
-
-   ```powershell
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe --allow-interactive-ipc install
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe start-service
-   ```
-
-5. Start and inspect an interface:
-
-   ```powershell
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe up wg0
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe status wg0
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe ddns-update wg0
-   ```
-
-6. Verify Windows network state:
+**检查 Windows 网络状态：**
 
    ```powershell
    netsh interface ipv4 show addresses
@@ -109,19 +83,10 @@ By default the IPC pipe is restricted to elevated Administrators and LocalSystem
    netsh interface ipv4 show dnsservers
    ```
 
-7. Stop and uninstall:
+## 说明
 
-   ```powershell
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe down wg0
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe stop-service
-   C:\opt\bin\wg-quick-win\wg-quick-win.exe uninstall
-   ```
-
-## Notes
-
-- `only_ifaces` takes priority over `skip_ifaces`.
-- Interface-level `SkipDDNS` is intentionally not supported; DDNS filtering is configured globally.
-- The IPC pipe allows LocalSystem and Administrators and has a medium integrity label.
-- `wireguard-mix.exe` requires `wintun.dll`; the launcher checks the WgBin directory and prepends the Wintun directory to the child process `PATH`.
-- If direct Go UAPI control cannot access a userspace WgBin, the manager falls back to `wg.exe setconf`.
-- Service installation, uninstallation, start, and stop require Administrator privileges. The CLI adds hints for common service and IPC startup errors.
+- `only_ifaces` 优先级高于 `skip_ifaces`。
+- IPC 管道允许 LocalSystem 和 Administrators 访问，并带有 medium integrity label。
+- `wireguard-mix.exe` 需要 `wintun.dll`；启动器会检查 WgBin 目录，并把 Wintun 目录加入子进程 `PATH`。
+- 如果直接通过 Go UAPI 无法访问 userspace WgBin，管理器会回退到 `wg.exe setconf`。
+- 服务安装、卸载、启动和停止需要管理员权限。CLI 会针对常见的服务和 IPC 启动错误给出提示。

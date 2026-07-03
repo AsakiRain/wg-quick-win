@@ -88,6 +88,44 @@ func TestInstallAndUninstall(t *testing.T) {
 	}
 }
 
+func TestInstallRepairsExistingService(t *testing.T) {
+	f := &fakeRunner{outputs: map[string][]byte{}, errors: map[string]error{}}
+	f.outputs[f.key("sc.exe", "query", serviceName)] = []byte("SERVICE_NAME")
+
+	useRunner(f, func() {
+		if err := InstallWithOptions("C:/conf/config.toml", InstallOptions{AllowInteractiveIPC: true}); err != nil {
+			t.Fatalf("InstallWithOptions error: %v", err)
+		}
+	})
+
+	var sawConfig bool
+	for _, call := range f.calls {
+		if len(call) > 2 && call[0] == "sc.exe" && call[1] == "config" && call[2] == serviceName {
+			sawConfig = true
+			joined := strings.Join(call, " ")
+			if !strings.Contains(joined, "start= auto") || !strings.Contains(joined, "--allow-interactive-ipc") {
+				t.Fatalf("repair config should set auto start and preserve ipc option, got %#v", call)
+			}
+		}
+	}
+	if !sawConfig {
+		t.Fatalf("expected sc.exe config call, got %#v", f.calls)
+	}
+}
+
+func TestUninstallMarkedForDeletionIsSuccess(t *testing.T) {
+	f := &fakeRunner{outputs: map[string][]byte{}, errors: map[string]error{}}
+	f.outputs[f.key("sc.exe", "query", serviceName)] = []byte("SERVICE_NAME")
+	f.outputs[f.key("sc.exe", "delete", serviceName)] = []byte("[SC] DeleteService 失败 1072:\n\n指定的服务已标记为删除。")
+	f.errors[f.key("sc.exe", "delete", serviceName)] = errors.New("exit status 1072")
+
+	useRunner(f, func() {
+		if err := Uninstall(); err != nil {
+			t.Fatalf("Uninstall should treat 1072 as success, got %v", err)
+		}
+	})
+}
+
 func TestStartAndStopService(t *testing.T) {
 	f := &fakeRunner{outputs: map[string][]byte{}, errors: map[string]error{}}
 

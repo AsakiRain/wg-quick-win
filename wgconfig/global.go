@@ -165,8 +165,11 @@ type SOCKS5Config struct {
 	// Address 代理地址
 	Address string `toml:"address"`
 
-	// ResolveType 解析类型（socks5h 表示域名在代理端解析）
-	ResolveType string `toml:"resolve_type"`
+	// Username 用户名（可选）
+	Username string `toml:"username"`
+
+	// Password 密码（可选）
+	Password string `toml:"password"`
 
 	// Timeout 超时时间（秒）
 	Timeout int `toml:"timeout"`
@@ -179,6 +182,12 @@ type HTTPConfig struct {
 
 	// Address 代理地址
 	Address string `toml:"address"`
+
+	// Username 用户名（可选）
+	Username string `toml:"username"`
+
+	// Password 密码（可选）
+	Password string `toml:"password"`
 
 	// Timeout 超时时间（秒）
 	Timeout int `toml:"timeout"`
@@ -270,9 +279,8 @@ func DefaultGlobalConfig() *GlobalConfig {
 		EnhancedDNS: DNSConfig{
 			DefaultResolver: "system",
 			SOCKS5: SOCKS5Config{
-				Enabled:     false,
-				Timeout:     10,
-				ResolveType: "socks5h",
+				Enabled: false,
+				Timeout: 10,
 			},
 			HTTP: HTTPConfig{
 				Enabled: false,

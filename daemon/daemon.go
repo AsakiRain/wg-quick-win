@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/ipc"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
@@ -126,6 +127,7 @@ func (c *ddnsServiceComponent) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	monitor.SetReporter(c.logDDNSResults)
 
 	watcher, err := NewInterfaceWatcher(c.rt.Config.StartOnBoot.ConfigDir, defaultWatchInterval, monitor)
 	if err != nil {
@@ -144,6 +146,7 @@ func (c *ddnsServiceComponent) Start(ctx context.Context) error {
 	}
 	c.monitor = monitor
 	c.watcher = watcher
+	c.logf("ddns monitor started interval=%s monitored_interfaces=%d", ddnsInterval(c.rt.Config.DDNS.Interval), len(monitor.snapshot()))
 	return nil
 }
 
@@ -160,6 +163,29 @@ func (c *ddnsServiceComponent) Stop(ctx context.Context) error {
 		return c.monitor.Stop(ctx)
 	}
 	return nil
+}
+
+func (c *ddnsServiceComponent) logDDNSResults(results []DDNSCheckResult, err error) {
+	status := formatDDNSResults(results)
+	if err != nil {
+		c.logf("ddns check completed with error: %s; %s", err, status)
+		return
+	}
+	c.logf("ddns check completed: %s", status)
+}
+
+func (c *ddnsServiceComponent) logf(format string, args ...any) {
+	if c != nil && c.rt != nil && c.rt.Logger != nil {
+		c.rt.Logger.Infof(format, args...)
+		syncLogger(c.rt.Logger, c.rt.LogFlush)
+	}
+}
+
+func ddnsInterval(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return defaultDDNSInterval
+	}
+	return interval
 }
 
 type componentGroup []Component

@@ -13,11 +13,13 @@ import (
 
 // DoTResolver DNS over TLS 解析器
 type DoTResolver struct {
-	servers  []string
-	timeout  time.Duration
-	insecure bool
-	mu       sync.RWMutex
-	current  int
+	servers    []string
+	timeout    time.Duration
+	insecure   bool
+	serverName string
+	proxy      proxyConfig
+	mu         sync.RWMutex
+	current    int
 }
 
 // DoT 服务器地址
@@ -32,6 +34,11 @@ var defaultDoTServers = []string{
 
 // NewDoTResolver 创建 DNS over TLS 解析器
 func NewDoTResolver(config DoTConfig) *DoTResolver {
+	return NewDoTResolverWithProxy(config, proxyConfig{})
+}
+
+// NewDoTResolverWithProxy 创建可通过代理访问的 DNS over TLS 解析器。
+func NewDoTResolverWithProxy(config DoTConfig, proxyCfg proxyConfig) *DoTResolver {
 	timeout := config.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -42,11 +49,17 @@ func NewDoTResolver(config DoTConfig) *DoTResolver {
 		servers = defaultDoTServers
 	}
 
+	if proxyCfg.Timeout <= 0 {
+		proxyCfg.Timeout = timeout
+	}
+
 	return &DoTResolver{
-		servers:  servers,
-		timeout:  timeout,
-		insecure: config.Insecure,
-		current:  0,
+		servers:    servers,
+		timeout:    timeout,
+		insecure:   config.Insecure,
+		serverName: config.ServerName,
+		proxy:      proxyCfg,
+		current:    0,
 	}
 }
 
@@ -75,16 +88,23 @@ func (r *DoTResolver) Resolve(ctx context.Context, host string) ([]net.IP, error
 
 func (r *DoTResolver) resolveWithServer(ctx context.Context, host, server string) ([]net.IP, error) {
 	// 创建 TLS 配置
+	serverName := r.serverName
+	if serverName == "" {
+		serverName = getServerName(server)
+	}
 	tlsConfig := &tls.Config{
-		ServerName:         getServerName(server),
+		ServerName:         serverName,
 		InsecureSkipVerify: r.insecure,
 	}
 
-	// 创建 TLS 连接
-	d := net.Dialer{Timeout: r.timeout}
-	conn, err := tls.DialWithDialer(&d, "tcp", server, tlsConfig)
+	rawConn, err := r.proxy.dialContext(ctx, "tcp", server)
 	if err != nil {
 		return nil, fmt.Errorf("连接 DoT 服务器失败：%w", err)
+	}
+	conn := tls.Client(rawConn, tlsConfig)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("TLS 握手失败：%w", err)
 	}
 	defer conn.Close()
 

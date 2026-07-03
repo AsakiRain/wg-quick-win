@@ -114,6 +114,11 @@ func NewWgBinManager(defaultBin, configDir string) *WgBinManager {
 
 // StartInterface 启动指定接口。
 func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
+	return m.StartInterfaceWithProgress(cfg, nil)
+}
+
+// StartInterfaceWithProgress starts an interface and reports major startup steps.
+func (m *WgBinManager) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, progress func(format string, args ...any)) error {
 	if cfg == nil {
 		return errors.New("interface config is nil")
 	}
@@ -128,6 +133,7 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	if bin == "" {
 		return fmt.Errorf("no wgbin configured for interface %s", cfg.Name)
 	}
+	reportProgress(progress, "wireguard: preparing interface=%s wgbin=%s", cfg.Name, bin)
 
 	m.mu.Lock()
 	if _, exists := m.instances[cfg.Name]; exists {
@@ -148,17 +154,22 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		return err
 	}
 
+	reportProgress(progress, "wireguard: starting WgBin process interface=%s", cfg.Name)
 	if err := inst.Start(context.Background()); err != nil {
 		m.cleanupInstance(cfg.Name)
 		return err
 	}
+	reportProgress(progress, "wireguard: WgBin process started interface=%s", cfg.Name)
 
-	if err := m.applyWireGuardConfig(cfg, 5*time.Second); err != nil {
+	reportProgress(progress, "wireguard: applying WireGuard config interface=%s", cfg.Name)
+	if err := m.applyWireGuardConfigWithProgress(cfg, 5*time.Second, progress); err != nil {
 		_ = inst.Stop(2 * time.Second)
 		m.cleanupInstance(cfg.Name)
 		return err
 	}
+	reportProgress(progress, "wireguard: WireGuard config applied interface=%s", cfg.Name)
 
+	reportProgress(progress, "wireguard: configuring Windows network interface=%s", cfg.Name)
 	routes, err := m.configureNetwork(cfg)
 	if err != nil {
 		_ = inst.Stop(2 * time.Second)
@@ -171,6 +182,7 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		m.hooks[cfg.Name] = h
 	}
 	m.mu.Unlock()
+	reportProgress(progress, "wireguard: Windows network configured interface=%s routes=%d", cfg.Name, len(routes))
 
 	if err := ExecuteHook(cfg.PostUp, cfg.Name); err != nil {
 		_ = inst.Stop(2 * time.Second)
@@ -193,18 +205,35 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 }
 
 func (m *WgBinManager) applyWireGuardConfig(cfg *wgconfig.InterfaceConfig, timeout time.Duration) error {
+	return m.applyWireGuardConfigWithProgress(cfg, timeout, nil)
+}
+
+func (m *WgBinManager) applyWireGuardConfigWithProgress(cfg *wgconfig.InterfaceConfig, timeout time.Duration, progress func(format string, args ...any)) error {
 	if cfg.HasDomainEndpoint() {
 		return fmt.Errorf("domain endpoints must be resolved before starting interface %s", cfg.Name)
 	}
 
+	reportProgress(progress, "wireguard: trying UAPI interface=%s", cfg.Name)
 	uapi, err := m.connectUAPI(cfg.Name, timeout)
 	if err == nil {
 		defer uapi.Close()
 		if err := setConfigWithRetry(uapi, interfaceToWGConfig(cfg), timeout); err == nil {
+			reportProgress(progress, "wireguard: configured via UAPI interface=%s", cfg.Name)
 			return nil
+		} else {
+			reportProgress(progress, "wireguard: UAPI set failed interface=%s error=%v", cfg.Name, err)
 		}
+	} else {
+		reportProgress(progress, "wireguard: UAPI unavailable interface=%s error=%v", cfg.Name, err)
 	}
+	reportProgress(progress, "wireguard: falling back to wg.exe setconf interface=%s", cfg.Name)
 	return m.setConfWithWGToolRetry(cfg, timeout)
+}
+
+func reportProgress(progress func(format string, args ...any), format string, args ...any) {
+	if progress != nil {
+		progress(format, args...)
+	}
 }
 
 func (m *WgBinManager) setConfWithWGToolRetry(cfg *wgconfig.InterfaceConfig, timeout time.Duration) error {

@@ -30,6 +30,7 @@ const (
 	RequestServiceUninstall
 	RequestList
 	RequestWG
+	MessageLog RequestType = 1000
 )
 
 // Request 表示 CLI 发给服务的请求。
@@ -47,6 +48,14 @@ type Response struct {
 	Error     string          `json:"error,omitempty"`
 	Data      json.RawMessage `json:"data,omitempty"`
 	Timestamp time.Time       `json:"timestamp"`
+}
+
+// LogEvent is a streaming progress message emitted before the final response.
+type LogEvent struct {
+	RequestID uint64    `json:"request_id"`
+	Level     string    `json:"level"`
+	Message   string    `json:"message"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 // Message 是传输层帧。
@@ -84,6 +93,26 @@ func NewResponseMessage(resp Response) (*Message, error) {
 		Version:   Version,
 		Type:      RequestUnknown,
 		RequestID: resp.RequestID,
+		Payload:   payload,
+	}, nil
+}
+
+// NewLogEventMessage encodes a streaming log/progress event.
+func NewLogEventMessage(event LogEvent) (*Message, error) {
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	if event.Level == "" {
+		event.Level = "info"
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return nil, fmt.Errorf("marshal log event failed: %w", err)
+	}
+	return &Message{
+		Version:   Version,
+		Type:      MessageLog,
+		RequestID: event.RequestID,
 		Payload:   payload,
 	}, nil
 }
@@ -173,4 +202,16 @@ func DecodeResponse(msg *Message) (*Response, error) {
 		return nil, fmt.Errorf("decode response failed: %w", err)
 	}
 	return &resp, nil
+}
+
+// DecodeLogEvent decodes a streaming log/progress event.
+func DecodeLogEvent(msg *Message) (*LogEvent, error) {
+	if msg == nil {
+		return nil, errors.New("message is required")
+	}
+	var event LogEvent
+	if err := json.Unmarshal(msg.Payload, &event); err != nil {
+		return nil, fmt.Errorf("decode log event failed: %w", err)
+	}
+	return &event, nil
 }

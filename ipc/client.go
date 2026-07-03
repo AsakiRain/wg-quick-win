@@ -17,6 +17,9 @@ type Client struct {
 	nextID atomic.Uint64
 }
 
+// EventHandler handles streaming progress events before the final response.
+type EventHandler func(event LogEvent)
+
 // NewClient 创建客户端。
 func NewClient(dialer Dialer) (*Client, error) {
 	if dialer == nil {
@@ -27,6 +30,11 @@ func NewClient(dialer Dialer) (*Client, error) {
 
 // Call 发送请求并返回响应。
 func (c *Client) Call(ctx context.Context, req Request) (*Response, error) {
+	return c.CallStreaming(ctx, req, nil)
+}
+
+// CallStreaming sends a request, streams progress events, and returns the final response.
+func (c *Client) CallStreaming(ctx context.Context, req Request, onEvent EventHandler) (*Response, error) {
 	if c == nil {
 		return nil, errors.New("client is nil")
 	}
@@ -51,19 +59,34 @@ func (c *Client) Call(ctx context.Context, req Request) (*Response, error) {
 		return nil, err
 	}
 
-	respMsg, err := ReadMessage(conn)
-	if err != nil {
-		return nil, err
+	for {
+		respMsg, err := ReadMessage(conn)
+		if err != nil {
+			return nil, err
+		}
+		if respMsg.RequestID != req.ID {
+			return nil, fmt.Errorf("response request id mismatch: got %d want %d", respMsg.RequestID, req.ID)
+		}
+		if respMsg.Type == MessageLog {
+			event, err := DecodeLogEvent(respMsg)
+			if err != nil {
+				return nil, err
+			}
+			if onEvent != nil {
+				onEvent(*event)
+			}
+			continue
+		}
+		resp, err := DecodeResponse(respMsg)
+		if err != nil {
+			return nil, err
+		}
+		if resp.RequestID != req.ID {
+			return nil, fmt.Errorf("response request id mismatch: got %d want %d", resp.RequestID, req.ID)
+		}
+		if !resp.Success {
+			return resp, errors.New(resp.Error)
+		}
+		return resp, nil
 	}
-	resp, err := DecodeResponse(respMsg)
-	if err != nil {
-		return nil, err
-	}
-	if resp.RequestID != req.ID {
-		return nil, fmt.Errorf("response request id mismatch: got %d want %d", resp.RequestID, req.ID)
-	}
-	if !resp.Success {
-		return resp, errors.New(resp.Error)
-	}
-	return resp, nil
 }

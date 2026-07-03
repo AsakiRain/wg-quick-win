@@ -26,7 +26,7 @@ var cmdRunner runner = execRunner{}
 func run(name string, args ...string) ([]byte, error) {
 	out, err := cmdRunner.Run(name, args...)
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
+		msg := strings.TrimSpace(decodeCommandOutput(out))
 		if msg != "" {
 			return out, fmt.Errorf("%s %v failed: %w: %s", name, args, err, msg)
 		}
@@ -55,14 +55,6 @@ type InstallOptions struct {
 
 // InstallWithOptions 注册 Windows 服务。
 func InstallWithOptions(configPath string, opts InstallOptions) error {
-	installed, err := IsInstalled()
-	if err != nil {
-		return err
-	}
-	if installed {
-		return nil
-	}
-
 	exe, err := currentExe()
 	if err != nil {
 		return fmt.Errorf("resolve executable failed: %w", err)
@@ -73,7 +65,24 @@ func InstallWithOptions(configPath string, opts InstallOptions) error {
 		extra = " --allow-interactive-ipc"
 	}
 	binPath := fmt.Sprintf("\"%s\" service --config \"%s\"%s", exe, configPath, extra)
-	_, err = run("sc.exe", "create", serviceName, "binPath=", binPath, "start=", "auto", "DisplayName=", "wg-quick-win")
+
+	installed, err := IsInstalled()
+	if err != nil {
+		return err
+	}
+	if !installed {
+		_, err = run("sc.exe", "create", serviceName, "binPath=", binPath, "start=", "auto", "DisplayName=", "wg-quick-win")
+		if err != nil {
+			return err
+		}
+	} else {
+		_, err = run("sc.exe", "config", serviceName, "binPath=", binPath, "start=", "auto", "DisplayName=", "wg-quick-win")
+		if err != nil {
+			return err
+		}
+	}
+
+	_, err = run("sc.exe", "failure", serviceName, "reset=", "60", "actions=", "restart/5000")
 	if err != nil {
 		return err
 	}
@@ -98,6 +107,9 @@ func Uninstall() error {
 	_, _ = run("sc.exe", "stop", serviceName)
 	_, err = run("sc.exe", "delete", serviceName)
 	if err != nil {
+		if isServiceMarkedForDelete(err) {
+			return nil
+		}
 		return err
 	}
 	return nil
@@ -121,7 +133,7 @@ func IsInstalled() (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	msg := strings.ToLower(string(out) + ";" + err.Error())
+	msg := strings.ToLower(decodeCommandOutput(out) + ";" + err.Error())
 	if strings.Contains(msg, "does not exist") || strings.Contains(msg, "1060") {
 		return false, nil
 	}
@@ -134,4 +146,14 @@ func IsInstalled() (bool, error) {
 		}
 	}
 	return false, err
+}
+
+func isServiceMarkedForDelete(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "1072") ||
+		strings.Contains(msg, "marked for deletion") ||
+		strings.Contains(msg, "标记为删除")
 }

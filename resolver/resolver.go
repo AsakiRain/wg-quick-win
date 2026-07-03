@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -29,7 +30,7 @@ type ResolverConfig struct {
 	DoH DoHConfig `toml:"doh"`
 	// 缓存
 	Cache CacheConfig `toml:"cache"`
-	// 默认解析器类型：system, socks5, http, dot, doh
+	// 默认解析器类型：system, dot, doh
 	DefaultResolver string `toml:"default_resolver"`
 }
 
@@ -58,10 +59,11 @@ type HTTPConfig struct {
 
 // DoTConfig DNS over TLS 配置
 type DoTConfig struct {
-	Enabled  bool          `toml:"enabled"`
-	Servers  []string      `toml:"servers"`
-	Timeout  time.Duration `toml:"timeout"`
-	Insecure bool          `toml:"insecure"`
+	Enabled    bool          `toml:"enabled"`
+	Servers    []string      `toml:"servers"`
+	Timeout    time.Duration `toml:"timeout"`
+	Insecure   bool          `toml:"insecure"`
+	ServerName string        `toml:"server_name"`
 }
 
 // DoHConfig DNS over HTTPS 配置
@@ -70,6 +72,7 @@ type DoHConfig struct {
 	Endpoints []string      `toml:"endpoints"`
 	Timeout   time.Duration `toml:"timeout"`
 	Insecure  bool          `toml:"insecure"`
+	UserAgent string        `toml:"user_agent"`
 }
 
 // CacheConfig DNS 缓存配置
@@ -163,26 +166,18 @@ func NewResolver(config ResolverConfig) (Resolver, error) {
 	// 根据默认解析器类型创建基础解析器
 	switch config.DefaultResolver {
 	case "socks5":
-		if config.SOCKS5.Enabled {
-			base = NewSocks5Resolver(config.SOCKS5)
-		} else {
-			base = NewSystemResolver(config.System)
-		}
+		return nil, fmt.Errorf("socks5 is a transport proxy, not a DNS resolver; use default_resolver = \"doh\" or \"dot\" with [socks5] enabled")
 	case "http":
-		if config.HTTP.Enabled {
-			base = NewHTTPResolver(config.HTTP)
-		} else {
-			base = NewSystemResolver(config.System)
-		}
+		return nil, fmt.Errorf("http is a transport proxy, not a DNS resolver; use default_resolver = \"doh\" or \"dot\" with [http] enabled")
 	case "dot":
 		if config.DoT.Enabled {
-			base = NewDoTResolver(config.DoT)
+			base = NewDoTResolverWithProxy(config.DoT, proxyConfigFromResolverConfig(config))
 		} else {
 			base = NewSystemResolver(config.System)
 		}
 	case "doh":
 		if config.DoH.Enabled {
-			base = NewDoHResolver(config.DoH)
+			base = NewDoHResolverWithProxy(config.DoH, proxyConfigFromResolverConfig(config))
 		} else {
 			base = NewSystemResolver(config.System)
 		}
@@ -196,4 +191,27 @@ func NewResolver(config ResolverConfig) (Resolver, error) {
 	}
 
 	return base, nil
+}
+
+func proxyConfigFromResolverConfig(config ResolverConfig) proxyConfig {
+	switch {
+	case config.SOCKS5.Enabled && config.SOCKS5.Address != "":
+		return proxyConfig{
+			Type:     "socks5",
+			Address:  config.SOCKS5.Address,
+			Username: config.SOCKS5.Username,
+			Password: config.SOCKS5.Password,
+			Timeout:  config.SOCKS5.Timeout,
+		}
+	case config.HTTP.Enabled && config.HTTP.Address != "":
+		return proxyConfig{
+			Type:     "http",
+			Address:  config.HTTP.Address,
+			Username: config.HTTP.Username,
+			Password: config.HTTP.Password,
+			Timeout:  config.HTTP.Timeout,
+		}
+	default:
+		return proxyConfig{}
+	}
 }

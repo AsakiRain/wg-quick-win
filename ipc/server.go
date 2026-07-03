@@ -41,6 +41,22 @@ type Server struct {
 	validator ConnValidator
 }
 
+type eventSinkKey struct{}
+
+type eventSink func(level, message string) error
+
+// EmitLog sends a streaming progress event to clients that support it.
+func EmitLog(ctx context.Context, level, message string) {
+	if ctx == nil {
+		return
+	}
+	sink, _ := ctx.Value(eventSinkKey{}).(eventSink)
+	if sink == nil {
+		return
+	}
+	_ = sink(level, message)
+}
+
 // NewServer 创建 IPC server。
 func NewServer(listener net.Listener, handler Handler) (*Server, error) {
 	return NewServerWithValidator(listener, handler, nil)
@@ -123,8 +139,26 @@ func (s *Server) HandleConn(ctx context.Context, conn io.ReadWriteCloser) error 
 		return writeErrorResponse(conn, req.ID, fmt.Errorf("request type mismatch"))
 	}
 
-	data, err := s.handler.Handle(ctx, req)
+	var writeMu sync.Mutex
+	streamCtx := context.WithValue(ctx, eventSinkKey{}, eventSink(func(level, message string) error {
+		msg, err := NewLogEventMessage(LogEvent{
+			RequestID: req.ID,
+			Level:     level,
+			Message:   message,
+		})
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return WriteMessage(conn, msg)
+	}))
+
+	data, err := s.handler.Handle(streamCtx, req)
 	if err != nil {
+		EmitLog(streamCtx, "error", "request failed: "+err.Error())
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		return writeErrorResponse(conn, req.ID, err)
 	}
 
@@ -132,6 +166,8 @@ func (s *Server) HandleConn(ctx context.Context, conn io.ReadWriteCloser) error 
 	if data != nil {
 		raw, err = json.Marshal(data)
 		if err != nil {
+			writeMu.Lock()
+			defer writeMu.Unlock()
 			return writeErrorResponse(conn, req.ID, fmt.Errorf("marshal response data failed: %w", err))
 		}
 	}
@@ -143,6 +179,8 @@ func (s *Server) HandleConn(ctx context.Context, conn io.ReadWriteCloser) error 
 	if err != nil {
 		return err
 	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	return WriteMessage(conn, respMsg)
 }
 

@@ -148,7 +148,16 @@ func callDaemon(reqType ipc.RequestType, iface string, options json.RawMessage) 
 	if err != nil {
 		return err
 	}
-	resp, err := client.Call(ctx, ipc.Request{Type: reqType, Interface: iface, Options: options})
+	req := ipc.Request{Type: reqType, Interface: iface, Options: options}
+	var onEvent ipc.EventHandler
+	if shouldStreamEvents(reqType) {
+		onEvent = func(event ipc.LogEvent) {
+			if event.Message != "" {
+				fmt.Fprintf(os.Stderr, "[service] %s\n", event.Message)
+			}
+		}
+	}
+	resp, err := client.CallStreaming(ctx, req, onEvent)
 	if err != nil {
 		if resp != nil && len(resp.Data) > 0 {
 			printResponseData(resp.Data)
@@ -160,6 +169,15 @@ func callDaemon(reqType ipc.RequestType, iface string, options json.RawMessage) 
 	}
 	fmt.Println("ok")
 	return nil
+}
+
+func shouldStreamEvents(reqType ipc.RequestType) bool {
+	switch reqType {
+	case ipc.RequestUp, ipc.RequestDown, ipc.RequestSync, ipc.RequestDDNSForceUpdate, ipc.RequestWG:
+		return true
+	default:
+		return false
+	}
 }
 
 func printResponseData(data json.RawMessage) error {
@@ -223,7 +241,16 @@ func withServiceHint(command string, err error) error {
 		return nil
 	}
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "1060") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not exist") || strings.Contains(msg, "指定的服务") {
+	if strings.Contains(msg, "1053") {
+		return fmt.Errorf("%s failed because the Windows service did not report startup in time; check `C:\\opt\\bin\\wg-quick-win\\logs\\service.log` and Windows Event Viewer for the real service-side error: %w", command, err)
+	}
+	if strings.Contains(msg, "1058") || strings.Contains(msg, "disabled") || strings.Contains(msg, "已被禁用") {
+		return fmt.Errorf("%s failed because the Windows service is disabled; run `wg-quick-win install` again to repair the service start type, then run `wg-quick-win start-service`: %w", command, err)
+	}
+	if strings.Contains(msg, "1072") || strings.Contains(msg, "marked for deletion") || strings.Contains(msg, "标记为删除") {
+		return fmt.Errorf("%s cannot finish because Windows has marked the service for deletion; close Services/Event Viewer/old terminals using it, wait a moment or reboot, then run `wg-quick-win install` again: %w", command, err)
+	}
+	if strings.Contains(msg, "1060") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not exist") || strings.Contains(msg, "服务不存在") {
 		return fmt.Errorf("%s failed because the wg-quick-win service is not installed; run `wg-quick-win install` first: %w", command, err)
 	}
 	if strings.Contains(msg, "access is denied") || strings.Contains(msg, "denied") || strings.Contains(msg, "拒绝") || strings.Contains(msg, " 5") {

@@ -85,6 +85,21 @@ func TestHintsForCommonFailures(t *testing.T) {
 	if missingErr == nil || !strings.Contains(missingErr.Error(), "service is not installed") {
 		t.Fatalf("expected missing service hint, got %v", missingErr)
 	}
+
+	timeoutErr := withServiceHint("start-service", errors.New("[SC] StartService 失败 1053: 服务没有及时响应启动或控制请求。"))
+	if timeoutErr == nil || !strings.Contains(timeoutErr.Error(), "did not report startup in time") {
+		t.Fatalf("expected 1053 startup hint, got %v", timeoutErr)
+	}
+
+	disabledErr := withServiceHint("start-service", errors.New("[SC] StartService 失败 1058: 无法启动服务，原因可能是已被禁用或与其相关联的设备没有启动。"))
+	if disabledErr == nil || !strings.Contains(disabledErr.Error(), "service is disabled") {
+		t.Fatalf("expected 1058 disabled hint, got %v", disabledErr)
+	}
+
+	deletePendingErr := withServiceHint("uninstall", errors.New("[SC] DeleteService 失败 1072: 指定的服务已标记为删除。"))
+	if deletePendingErr == nil || !strings.Contains(deletePendingErr.Error(), "marked the service for deletion") {
+		t.Fatalf("expected 1072 pending delete hint, got %v", deletePendingErr)
+	}
 }
 
 func overrideCLIForTest() func() {

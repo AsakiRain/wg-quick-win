@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/AsakiRain/logger-go"
 	"github.com/wg-quick-win/wg-quick-win/ipc"
@@ -84,20 +85,31 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 		DefaultResolver: cfg.EnhancedDNS.DefaultResolver,
 		System:          resolver.SystemConfig{},
 		SOCKS5: resolver.SOCKS5Config{
-			Enabled: cfg.EnhancedDNS.SOCKS5.Enabled,
-			Address: cfg.EnhancedDNS.SOCKS5.Address,
+			Enabled:  cfg.EnhancedDNS.SOCKS5.Enabled,
+			Address:  cfg.EnhancedDNS.SOCKS5.Address,
+			Username: cfg.EnhancedDNS.SOCKS5.Username,
+			Password: cfg.EnhancedDNS.SOCKS5.Password,
+			Timeout:  secondsDuration(cfg.EnhancedDNS.SOCKS5.Timeout),
 		},
 		HTTP: resolver.HTTPConfig{
-			Enabled: cfg.EnhancedDNS.HTTP.Enabled,
-			Address: cfg.EnhancedDNS.HTTP.Address,
+			Enabled:  cfg.EnhancedDNS.HTTP.Enabled,
+			Address:  cfg.EnhancedDNS.HTTP.Address,
+			Username: cfg.EnhancedDNS.HTTP.Username,
+			Password: cfg.EnhancedDNS.HTTP.Password,
+			Timeout:  secondsDuration(cfg.EnhancedDNS.HTTP.Timeout),
 		},
 		DoT: resolver.DoTConfig{
-			Enabled: cfg.EnhancedDNS.DoT.Enabled,
-			Servers: cfg.EnhancedDNS.DoT.Servers,
+			Enabled:    cfg.EnhancedDNS.DoT.Enabled,
+			Servers:    cfg.EnhancedDNS.DoT.Servers,
+			Timeout:    secondsDuration(cfg.EnhancedDNS.DoT.Timeout),
+			Insecure:   cfg.EnhancedDNS.DoT.InsecureSkipVerify,
+			ServerName: cfg.EnhancedDNS.DoT.ServerName,
 		},
 		DoH: resolver.DoHConfig{
 			Enabled:   cfg.EnhancedDNS.DoH.Enabled,
 			Endpoints: cfg.EnhancedDNS.DoH.Endpoints,
+			Timeout:   secondsDuration(cfg.EnhancedDNS.DoH.Timeout),
+			UserAgent: cfg.EnhancedDNS.DoH.UserAgent,
 		},
 		Cache: resolver.CacheConfig{
 			Enabled: cfg.EnhancedDNS.Cache.Enabled,
@@ -129,6 +141,13 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 			return ipc.ListenNamedPipeWithOptions("", opts.AllowInteractiveIPC)
 		},
 	}, nil
+}
+
+func secondsDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func wgBinLogDir(logFile string) string {

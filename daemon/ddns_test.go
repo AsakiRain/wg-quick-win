@@ -202,6 +202,9 @@ func TestDDNSMonitorSkipsUnchangedRuntimeEndpoint(t *testing.T) {
 	if len(results) != 1 || results[0].Updated {
 		t.Fatalf("unchanged runtime endpoint should not update, got %#v", results)
 	}
+	if !results[0].PreviousIP.Equal(net.ParseIP("203.0.113.10")) {
+		t.Fatalf("previous IP should come from runtime endpoint, got %#v", results[0].PreviousIP)
+	}
 	if len(updater.updates) != 0 {
 		t.Fatalf("unchanged runtime endpoint should not call update, got %d", len(updater.updates))
 	}

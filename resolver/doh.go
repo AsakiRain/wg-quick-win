@@ -19,6 +19,8 @@ type DoHResolver struct {
 	endpoints []string
 	timeout   time.Duration
 	insecure  bool
+	userAgent string
+	proxy     proxyConfig
 	mu        sync.RWMutex
 	current   int
 	client    *http.Client
@@ -33,6 +35,11 @@ var defaultDoHEndpoints = []string{
 
 // NewDoHResolver 创建 DNS over HTTPS 解析器
 func NewDoHResolver(config DoHConfig) *DoHResolver {
+	return NewDoHResolverWithProxy(config, proxyConfig{})
+}
+
+// NewDoHResolverWithProxy 创建可通过代理访问的 DNS over HTTPS 解析器。
+func NewDoHResolverWithProxy(config DoHConfig, proxyCfg proxyConfig) *DoHResolver {
 	timeout := config.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -51,11 +58,25 @@ func NewDoHResolver(config DoHConfig) *DoHResolver {
 		IdleConnTimeout:       30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	if proxyCfg.enabled() {
+		if proxyCfg.Timeout <= 0 {
+			proxyCfg.Timeout = timeout
+		}
+		if proxyCfg.Type == "http" {
+			if proxyURL, err := proxyCfg.httpProxyURL(); err == nil {
+				transport.Proxy = http.ProxyURL(proxyURL)
+			}
+		} else {
+			transport.DialContext = proxyCfg.dialContext
+		}
+	}
 
 	return &DoHResolver{
 		endpoints: endpoints,
 		timeout:   timeout,
 		insecure:  config.Insecure,
+		userAgent: config.UserAgent,
+		proxy:     proxyCfg,
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   timeout,
@@ -102,6 +123,9 @@ func (r *DoHResolver) resolveWithEndpoint(ctx context.Context, host, endpoint st
 	// 设置 Content-Type
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
+	if r.userAgent != "" {
+		req.Header.Set("User-Agent", r.userAgent)
+	}
 
 	// 发送请求
 	resp, err := r.client.Do(req)
@@ -143,6 +167,9 @@ func (r *DoHResolver) resolveWithGet(ctx context.Context, host, endpoint string)
 	}
 
 	req.Header.Set("Accept", "application/dns-message")
+	if r.userAgent != "" {
+		req.Header.Set("User-Agent", r.userAgent)
+	}
 
 	// 发送请求
 	resp, err := r.client.Do(req)
@@ -195,6 +222,9 @@ func (r *DoHResolver) ResolveJSON(ctx context.Context, host string) ([]net.IP, e
 	}
 
 	req.Header.Set("Accept", "application/dns-json")
+	if r.userAgent != "" {
+		req.Header.Set("User-Agent", r.userAgent)
+	}
 
 	// 发送请求
 	resp, err := r.client.Do(req)

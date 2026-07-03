@@ -280,6 +280,25 @@ func TestResolverFactory(t *testing.T) {
 	}
 }
 
+func TestResolverFactoryRejectsProxyAsResolver(t *testing.T) {
+	for _, defaultResolver := range []string{"socks5", "http"} {
+		_, err := NewResolver(ResolverConfig{
+			DefaultResolver: defaultResolver,
+			SOCKS5: SOCKS5Config{
+				Enabled: true,
+				Address: "127.0.0.1:1080",
+			},
+			HTTP: HTTPConfig{
+				Enabled: true,
+				Address: "127.0.0.1:7890",
+			},
+		})
+		if err == nil {
+			t.Fatalf("%s should be rejected as a DNS resolver", defaultResolver)
+		}
+	}
+}
+
 // mockResolver 模拟解析器用于测试
 type mockResolver struct {
 	resolveFunc func(ctx context.Context, host string) ([]net.IP, error)

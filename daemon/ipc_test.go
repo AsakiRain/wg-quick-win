@@ -173,7 +173,7 @@ func TestIPCHandlerDDNSForceUpdate(t *testing.T) {
 		t.Fatalf("unexpected update: %#v", manager.updates[0])
 	}
 	resp, ok := out.(map[string]string)
-	if !ok || !strings.Contains(resp["output"], "endpoint=peer.example.com:51820") || !strings.Contains(resp["output"], "resolved_ip=203.0.113.10") || !strings.Contains(resp["output"], "status=updated") {
+	if !ok || !strings.Contains(resp["output"], "endpoint=peer.example.com:51820") || !strings.Contains(resp["output"], "previous_ip=-") || !strings.Contains(resp["output"], "resolved_ip=203.0.113.10") || !strings.Contains(resp["output"], "status=updated") {
 		t.Fatalf("unexpected output: %#v", out)
 	}
 }
@@ -200,7 +200,7 @@ func TestIPCHandlerDDNSForceUpdateSkipsStoppedInterface(t *testing.T) {
 		t.Fatalf("stopped interface should not be updated, got %d updates", len(manager.updates))
 	}
 	resp, ok := out.(map[string]string)
-	if !ok || !strings.Contains(resp["output"], "endpoint=peer.example.com:51820") || !strings.Contains(resp["output"], "resolved_ip=-") || !strings.Contains(resp["output"], "status=skipped: interface not running") {
+	if !ok || !strings.Contains(resp["output"], "endpoint=peer.example.com:51820") || !strings.Contains(resp["output"], "previous_ip=-") || !strings.Contains(resp["output"], "resolved_ip=-") || !strings.Contains(resp["output"], "status=skipped: interface not running") {
 		t.Fatalf("unexpected output: %#v", out)
 	}
 }

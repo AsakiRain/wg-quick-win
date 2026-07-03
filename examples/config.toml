@@ -21,17 +21,22 @@ skip_ifaces = []
 only_ifaces = []
 
 [enhanced_dns]
+# 可选值：system, doh, dot
+# socks5/http 不是 DNS resolver，只作为 doh/dot 的传输代理。
 default_resolver = "system"
 
 [enhanced_dns.socks5]
 enabled = false
 address = "127.0.0.1:1080"
-resolve_type = "socks5h"
+# username = ""
+# password = ""
 timeout = 10
 
 [enhanced_dns.http]
 enabled = false
 address = "http://127.0.0.1:7890"
+# username = ""
+# password = ""
 timeout = 10
 
 [enhanced_dns.dot]

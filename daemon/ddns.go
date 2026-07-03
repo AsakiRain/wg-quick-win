@@ -36,10 +36,14 @@ type DDNSMonitor struct {
 	resolver   resolver.Resolver
 	updater    EndpointUpdater
 	interfaces map[string]*InterfaceMonitor
+	reporter   DDNSReporter
 
 	cancel context.CancelFunc
 	done   chan struct{}
 }
+
+// DDNSReporter receives every background DDNS check result.
+type DDNSReporter func(results []DDNSCheckResult, err error)
 
 // InterfaceMonitor 保存单个接口的 DDNS 监控状态。
 type InterfaceMonitor struct {
@@ -47,6 +51,16 @@ type InterfaceMonitor struct {
 	Config       *wgconfig.InterfaceConfig
 	Endpoints    map[wgtypes.Key]DomainEndpoint
 	LastKnownIPs map[wgtypes.Key]net.IP
+}
+
+// SetReporter sets an optional callback used by the daemon to log background checks.
+func (m *DDNSMonitor) SetReporter(reporter DDNSReporter) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.reporter = reporter
+	m.mu.Unlock()
 }
 
 // DomainEndpoint 表示一个仍以域名配置的 peer endpoint。
@@ -61,6 +75,7 @@ type DDNSCheckResult struct {
 	Peer       wgtypes.Key
 	Host       string
 	Port       int
+	PreviousIP net.IP
 	ResolvedIP net.IP
 	Updated    bool
 	Skipped    string
@@ -261,8 +276,18 @@ func (m *DDNSMonitor) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			_ = m.CheckOnce(ctx)
+			results, err := m.CheckOnceWithResults(ctx)
+			m.report(results, err)
 		}
+	}
+}
+
+func (m *DDNSMonitor) report(results []DDNSCheckResult, err error) {
+	m.mu.RLock()
+	reporter := m.reporter
+	m.mu.RUnlock()
+	if reporter != nil {
+		reporter(results, err)
 	}
 }
 
@@ -326,16 +351,23 @@ func (m *DDNSMonitor) checkInterface(ctx context.Context, im *InterfaceMonitor) 
 		}
 		result.ResolvedIP = ip
 
+		last := im.LastKnownIPs[peer]
 		if provider, ok := m.updater.(currentEndpointProvider); ok {
 			current, err := provider.GetPeerEndpoint(im.Name, peer)
+			if err == nil && current != nil && current.IP != nil {
+				result.PreviousIP = append(net.IP(nil), current.IP...)
+			}
 			if err == nil && sameEndpoint(current, ip, endpoint.Port) {
 				m.setLastKnownIP(im.Name, peer, ip)
 				results = append(results, result)
 				continue
 			}
 		}
+		if result.PreviousIP == nil && last != nil {
+			result.PreviousIP = append(net.IP(nil), last...)
+		}
 
-		if last := im.LastKnownIPs[peer]; last != nil && last.Equal(ip) {
+		if last != nil && last.Equal(ip) {
 			results = append(results, result)
 			continue
 		}

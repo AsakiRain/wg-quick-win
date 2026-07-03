@@ -25,6 +25,10 @@ type interfaceManager interface {
 	UpdatePeerEndpoint(iface string, peer wgtypes.Key, endpoint *net.UDPAddr) error
 }
 
+type progressInterfaceManager interface {
+	StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, progress func(format string, args ...any)) error
+}
+
 // IPCHandler routes IPC requests to daemon runtime dependencies.
 type IPCHandler struct {
 	cfg      *wgconfig.GlobalConfig
@@ -56,13 +60,13 @@ func (h *IPCHandler) Handle(ctx context.Context, req *ipc.Request) (any, error) 
 	if req == nil {
 		return nil, errors.New("request is nil")
 	}
-	h.logf("ipc request type=%d iface=%s", req.Type, req.Interface)
+	h.progress(ctx, "ipc %s", describeIPCRequest(req))
 
 	switch req.Type {
 	case ipc.RequestUp:
 		return h.handleUp(ctx, req.Interface)
 	case ipc.RequestDown:
-		return nil, h.handleDown(req.Interface)
+		return nil, h.handleDown(ctx, req.Interface)
 	case ipc.RequestStatus:
 		return h.handleStatus(req.Interface)
 	case ipc.RequestSync:
@@ -72,7 +76,7 @@ func (h *IPCHandler) Handle(ctx context.Context, req *ipc.Request) (any, error) 
 	case ipc.RequestList:
 		return h.handleList()
 	case ipc.RequestWG:
-		return h.handleWG(req.Options)
+		return h.handleWG(ctx, req.Options)
 	default:
 		return nil, fmt.Errorf("unsupported request type: %d", req.Type)
 	}
@@ -108,44 +112,59 @@ func (h *IPCHandler) handleList() (any, error) {
 	return map[string]any{"interfaces": items}, nil
 }
 
-func (h *IPCHandler) handleWG(raw json.RawMessage) (any, error) {
+func (h *IPCHandler) handleWG(ctx context.Context, raw json.RawMessage) (any, error) {
 	var opts wgOptions
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &opts); err != nil {
 			return nil, err
 		}
 	}
+	h.progress(ctx, "wg: running wg.exe args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
 	out, err := wireguard.RunWGTool("wg.exe", opts.Args)
 	if err != nil {
+		h.progress(ctx, "wg: failed args=%s error=%v", emptyPlaceholder(strings.Join(opts.Args, " ")), err)
 		return map[string]string{"output": out}, err
 	}
+	h.progress(ctx, "wg: completed args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
 	return map[string]string{"output": out}, nil
 }
 
 func (h *IPCHandler) handleUp(ctx context.Context, iface string) (any, error) {
+	h.progress(ctx, "up: loading interface config interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
+		h.progress(ctx, "up: failed to load interface config interface=%s error=%v", iface, err)
 		return nil, err
 	}
+	wgbin := cfg.WgBin
+	if wgbin == "" && h.cfg != nil {
+		wgbin = h.cfg.WireGuard.DefaultBin
+	}
+	h.progress(ctx, "up: resolving peer endpoints interface=%s", cfg.Name)
 	startCfg, err := resolveInterfaceEndpoints(ctx, cfg, h.resolver)
 	if err != nil {
+		h.progress(ctx, "up: endpoint resolution failed interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	if err := h.manager.StartInterface(startCfg); err != nil {
+	h.progress(ctx, "up: starting interface interface=%s wgbin=%s", cfg.Name, emptyPlaceholder(wgbin))
+	if err := h.startInterface(ctx, startCfg); err != nil {
+		h.progress(ctx, "up: start failed interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	h.logf("interface up: %s", cfg.Name)
+	h.progress(ctx, "up: interface started interface=%s", cfg.Name)
 	return h.statusFor(cfg.Name)
 }
 
-func (h *IPCHandler) handleDown(iface string) error {
+func (h *IPCHandler) handleDown(ctx context.Context, iface string) error {
 	if iface == "" {
 		return errors.New("interface is required")
 	}
+	h.progress(ctx, "down: stopping interface=%s", iface)
 	if err := h.manager.StopInterface(iface); err != nil {
+		h.progress(ctx, "down: stop failed interface=%s error=%v", iface, err)
 		return err
 	}
-	h.logf("interface down: %s", iface)
+	h.progress(ctx, "down: interface stopped interface=%s", iface)
 	return nil
 }
 
@@ -167,23 +186,32 @@ func (h *IPCHandler) handleStatus(iface string) (any, error) {
 }
 
 func (h *IPCHandler) handleSync(ctx context.Context, iface string) (any, error) {
+	h.progress(ctx, "sync: loading interface config interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
+		h.progress(ctx, "sync: failed to load interface config interface=%s error=%v", iface, err)
 		return nil, err
 	}
 
 	if _, err := h.manager.GetStatus(cfg.Name); err == nil {
+		h.progress(ctx, "sync: stopping existing interface interface=%s", cfg.Name)
 		if err := h.manager.StopInterface(cfg.Name); err != nil {
+			h.progress(ctx, "sync: stop failed interface=%s error=%v", cfg.Name, err)
 			return nil, err
 		}
 	}
+	h.progress(ctx, "sync: resolving peer endpoints interface=%s", cfg.Name)
 	startCfg, err := resolveInterfaceEndpoints(ctx, cfg, h.resolver)
 	if err != nil {
+		h.progress(ctx, "sync: endpoint resolution failed interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	if err := h.manager.StartInterface(startCfg); err != nil {
+	h.progress(ctx, "sync: starting interface interface=%s", cfg.Name)
+	if err := h.startInterface(ctx, startCfg); err != nil {
+		h.progress(ctx, "sync: start failed interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
+	h.progress(ctx, "sync: interface reloaded interface=%s", cfg.Name)
 	return h.statusFor(cfg.Name)
 }
 
@@ -198,19 +226,24 @@ func (h *IPCHandler) handleDDNSForceUpdate(ctx context.Context, iface string) (a
 	}
 
 	if iface != "" {
+		h.progress(ctx, "ddns-update: checking interface=%s", iface)
 		cfg, err := h.loadInterface(iface)
 		if err != nil {
+			h.progress(ctx, "ddns-update: failed to load interface config interface=%s error=%v", iface, err)
 			return nil, err
 		}
 		if err := monitor.AddInterface(cfg); err != nil {
 			return nil, err
 		}
 		results, err := monitor.CheckOnceWithResults(ctx)
+		h.progress(ctx, "ddns-update: completed interface=%s results=%d", iface, len(results))
 		return map[string]string{"output": formatDDNSResults(results)}, ignoreResultErrors(results, err)
 	}
 
+	h.progress(ctx, "ddns-update: checking all configured interfaces")
 	ifaces, err := wgconfig.ScanInterfaceConfigs(h.cfg.StartOnBoot.ConfigDir)
 	if err != nil {
+		h.progress(ctx, "ddns-update: failed to scan interface configs error=%v", err)
 		return nil, err
 	}
 	for name, cfg := range ifaces {
@@ -220,6 +253,7 @@ func (h *IPCHandler) handleDDNSForceUpdate(ctx context.Context, iface string) (a
 		}
 	}
 	results, err := monitor.CheckOnceWithResults(ctx)
+	h.progress(ctx, "ddns-update: completed all interfaces results=%d", len(results))
 	return map[string]string{"output": formatDDNSResults(results)}, ignoreResultErrors(results, err)
 }
 
@@ -242,6 +276,10 @@ func formatDDNSResults(results []DDNSCheckResult) string {
 		if result.ResolvedIP != nil {
 			ip = result.ResolvedIP.String()
 		}
+		previousIP := "-"
+		if result.PreviousIP != nil {
+			previousIP = result.PreviousIP.String()
+		}
 		status := "unchanged"
 		if result.Updated {
 			status = "updated"
@@ -252,7 +290,7 @@ func formatDDNSResults(results []DDNSCheckResult) string {
 		if result.Error != "" {
 			status = "error: " + result.Error
 		}
-		fmt.Fprintf(&b, "%s  endpoint=%s  resolved_ip=%s  status=%s\n", result.Interface, endpoint, ip, status)
+		fmt.Fprintf(&b, "%s  endpoint=%s  previous_ip=%s  resolved_ip=%s  status=%s\n", result.Interface, endpoint, previousIP, ip, status)
 	}
 	return b.String()
 }
@@ -262,6 +300,62 @@ func (h *IPCHandler) logf(format string, args ...any) {
 		h.logger.Infof(format, args...)
 		syncLogger(h.logger, h.logFlush)
 	}
+}
+
+func (h *IPCHandler) progress(ctx context.Context, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	h.logf("%s", msg)
+	ipc.EmitLog(ctx, "info", msg)
+}
+
+func (h *IPCHandler) startInterface(ctx context.Context, cfg *wgconfig.InterfaceConfig) error {
+	if starter, ok := h.manager.(progressInterfaceManager); ok {
+		return starter.StartInterfaceWithProgress(cfg, func(format string, args ...any) {
+			h.progress(ctx, format, args...)
+		})
+	}
+	return h.manager.StartInterface(cfg)
+}
+
+func describeIPCRequest(req *ipc.Request) string {
+	if req == nil {
+		return "unknown"
+	}
+	switch req.Type {
+	case ipc.RequestUp:
+		return fmt.Sprintf("up interface=%s", emptyPlaceholder(req.Interface))
+	case ipc.RequestDown:
+		return fmt.Sprintf("down interface=%s", emptyPlaceholder(req.Interface))
+	case ipc.RequestStatus:
+		if req.Interface == "" {
+			return "status all"
+		}
+		return fmt.Sprintf("status interface=%s", req.Interface)
+	case ipc.RequestSync:
+		return fmt.Sprintf("sync interface=%s", emptyPlaceholder(req.Interface))
+	case ipc.RequestDDNSForceUpdate:
+		if req.Interface == "" {
+			return "ddns-update all"
+		}
+		return fmt.Sprintf("ddns-update interface=%s", req.Interface)
+	case ipc.RequestList:
+		return "list configured-interfaces"
+	case ipc.RequestWG:
+		var opts wgOptions
+		if len(req.Options) > 0 && json.Unmarshal(req.Options, &opts) == nil {
+			return fmt.Sprintf("wg args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
+		}
+		return "wg args=<invalid>"
+	default:
+		return fmt.Sprintf("unknown type=%d interface=%s options_bytes=%d", req.Type, emptyPlaceholder(req.Interface), len(req.Options))
+	}
+}
+
+func emptyPlaceholder(value string) string {
+	if value == "" {
+		return "<none>"
+	}
+	return value
 }
 
 func (h *IPCHandler) loadInterface(iface string) (*wgconfig.InterfaceConfig, error) {
