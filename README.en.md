@@ -1,29 +1,33 @@
 # wg-quick-win
 
-`wg-quick-win` is a Windows service and CLI implementation of `wg-quick`. It manages WireGuard / wireguard-mix interfaces through a Windows service, with per-interface WgBin startup, DDNS endpoint refresh, enhanced DNS resolvers, and NamedPipe IPC.
+`wg-quick-win` is a Windows service and CLI implementation in the spirit of `wg-quick`. It manages WireGuard / wireguard-mix interfaces through a Windows service and supports per-interface WgBin binaries, DDNS endpoint refresh, DoH/DoT resolvers, SOCKS5/HTTP transport proxies, service logs, WgBin logs, and NamedPipe IPC.
 
 中文文档: [README.md](README.md)
 
-## Status
+## Features
 
-This repository is ready for Windows release validation. Unit tests pass with:
-
-```powershell
-go test ./...
-```
+- Windows service with CLI control over IPC.
+- `up`, `down`, `sync`, `status`, `list`, `ddns-update`, and `wg` commands.
+- Per-interface `WgBin`, supporting official WireGuard and wireguard-mix.
+- Domain peer endpoints are resolved before interface configuration.
+- Periodic DDNS updates only rewrite peer endpoints when the resolved IP changes.
+- DoH / DoT resolvers, with SOCKS5 / HTTP as transport proxies for DoH/DoT.
+- Immediate service log flushing by default and per-interface WgBin log files.
+- Optional non-elevated interactive IPC access stored in the Windows service `binPath`, not in editable TOML.
 
 ## Build
 
 ```powershell
-go build -o C:\path\to\installation\wg-quick-win.exe .\cmd\wg-quick-win
+go test ./...
+go build -o C:\opt\bin\wg-quick-win\wg-quick-win.exe .\cmd\wg-quick-win
 ```
 
-## Configuration
+## Layout
 
-By default, `wg-quick-win.exe` reads files from its own directory. A typical install layout is:
+By default, `wg-quick-win.exe` reads `config.toml` from its own directory. Recommended layout:
 
 ```text
-C:\path\to\installation\
+C:\opt\bin\wg-quick-win\
   wg-quick-win.exe
   config.toml
   interfaces\
@@ -38,62 +42,136 @@ config:     <exe-dir>\config.toml
 interfaces: <directory-containing-config.toml>\interfaces
 ```
 
-For example, if the executable is `C:\opt\bin\wg-quick-win\wg-quick-win.exe` and no `--config` is provided, it reads `C:\opt\bin\wg-quick-win\config.toml`; the default interface config directory is `C:\opt\bin\wg-quick-win\interfaces`.
+Example files:
 
-Select the DNS resolver with `[enhanced_dns].default_resolver`. Supported values are:
+- `examples/config.toml`
+- `examples/interfaces/wg0.conf`
+
+Copy the examples:
+
+```powershell
+New-Item -ItemType Directory -Force C:\opt\bin\wg-quick-win\interfaces
+Copy-Item .\examples\config.toml C:\opt\bin\wg-quick-win\config.toml
+Copy-Item .\examples\interfaces\wg0.conf C:\opt\bin\wg-quick-win\interfaces\wg0.conf
+```
+
+Escape backslashes in TOML double-quoted Windows paths:
+
+```toml
+default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
+```
+
+Or use TOML single quotes:
+
+```toml
+default_bin = 'C:\Program Files\WireGuard\wireguard.exe'
+```
+
+## Service
+
+Run as Administrator:
+
+```powershell
+wg-quick-win --allow-interactive-ipc install
+wg-quick-win start-service
+```
+
+`--allow-interactive-ipc` allows logged-in interactive users to access IPC without elevation. By default, IPC is restricted to LocalSystem and elevated Administrators.
+
+Uninstall:
+
+```powershell
+wg-quick-win stop-service
+wg-quick-win uninstall
+```
+
+If Windows returns `1072`, the service is marked for deletion but still has open handles. Close Services, Event Viewer, and old terminals, then wait; reboot Windows if needed.
+
+## DNS And DDNS
+
+Select the DNS resolver with `[enhanced_dns].default_resolver`:
 
 ```toml
 [enhanced_dns]
 default_resolver = "system" # options: system, doh, dot
 ```
 
-`socks5` and `http` are not resolver names and must not be used as `default_resolver`; they are transport proxies used by `doh` or `dot`.
+`socks5` and `http` are not resolver names and must not be used as `default_resolver`. They are transport proxies used by `doh` or `dot`; SOCKS5 takes priority if both are enabled.
 
-Example files are in:
+`ddns-update` prints:
 
-- `examples/config.toml`
-- `examples/interfaces/wg0.conf`
+```text
+wg0  endpoint=example.com:51820  previous_ip=1.2.3.4  resolved_ip=1.2.3.4  status=unchanged
+```
 
-By default, service logs are written to the configured `[log].file` path and flushed immediately for easier debugging. WgBin stdout/stderr is redirected to the same directory as `%interface%.log`; set `[log].wgbin_flush = true` only when you need immediate WgBin log flushes.
+Statuses:
 
-Service shutdown defaults to closing interfaces started through wg-quick-win. Set `[service].stop_interfaces_on_exit = false` to leave WgBin interfaces running when the service stops; on the next start, wg-quick-win discovers existing interfaces through `wg.exe show interfaces` for status and DDNS control.
-
-Domain peer endpoints are resolved by wg-quick-win before configuration. Resolvers support `system`, DoT, DoH, and cache; SOCKS5/HTTP are transport proxies for DoT/DoH only, not plain DNS resolvers. `ddns-update` prints the configured endpoint, resolved IP, and whether the running endpoint was updated, unchanged, skipped, or failed.
-
-When `default_resolver` is set to `dot` or `doh`, enabled `[enhanced_dns.socks5]` or `[enhanced_dns.http]` settings are used as the transport proxy for DoT/DoH requests. If both are enabled, SOCKS5 takes priority.
+- `updated`: resolved IP differs from the current endpoint and was updated.
+- `unchanged`: resolved IP did not change, so the endpoint was not rewritten.
+- `skipped: interface not running`: the interface is not running.
+- `error: ...`: resolve or update failed.
 
 ## Commands
 
 ```powershell
 wg-quick-win help
-wg-quick-win --allow-interactive-ipc install
-wg-quick-win start-service
-wg-quick-win status
 wg-quick-win list
+wg-quick-win status
+wg-quick-win status wg0
 wg-quick-win up wg0
 wg-quick-win sync wg0
-wg-quick-win ddns-update <wg0>
-wg-quick-win wg <show wg0>
+wg-quick-win ddns-update
+wg-quick-win ddns-update wg0
+wg-quick-win wg show
+wg-quick-win wg show wg0
 wg-quick-win down wg0
-wg-quick-win stop-service
-wg-quick-win uninstall
 ```
 
-`up`, `down`, `status`, `sync`, and `ddns-update` talk to the Windows service through `\\.\pipe\wg-quick-win`.
+`up`, `down`, `sync`, `ddns-update`, and `wg` stream service-side progress to the CLI, making WgBin startup, UAPI, `wg.exe setconf`, and network configuration failures easier to diagnose.
 
-By default the IPC pipe is restricted to elevated Administrators and LocalSystem. If you install with `--allow-interactive-ipc`, that choice is stored in the Windows service `binPath`, not in the editable TOML config. This makes non-elevated interactive CLI use possible after an Administrator explicitly opts in during service installation.
+## Logs
 
-**Verify Windows network state:**
+Service logs are configured by `[log].file`. The example config writes to:
 
-   ```powershell
-   netsh interface ipv4 show addresses
-   netsh interface ipv4 show route
-   netsh interface ipv4 show dnsservers
-   ```
+```text
+C:\opt\bin\wg-quick-win\logs\service.log
+```
+
+Each interface's WgBin stdout/stderr is written to:
+
+```text
+C:\opt\bin\wg-quick-win\logs\<interface>.log
+```
+
+`[log].flush = true` flushes service logs immediately. `[log].wgbin_flush = true` also flushes WgBin logs immediately, which is mainly useful when debugging wireguard-mix.
+
 ## Notes
 
 - `only_ifaces` takes priority over `skip_ifaces`.
-- The IPC pipe allows LocalSystem and Administrators and has a medium integrity label.
+- `[service].stop_interfaces_on_exit = true` stops interfaces when the service stops; set it to `false` to leave interfaces running.
 - `wireguard-mix.exe` requires `wintun.dll`; the launcher checks the WgBin directory and prepends the Wintun directory to the child process `PATH`.
-- If direct Go UAPI control cannot access a userspace WgBin, the manager falls back to `wg.exe setconf`.
-- Service installation, uninstallation, start, and stop require Administrator privileges. The CLI adds hints for common service and IPC startup errors.
+- If Go UAPI cannot access a userspace WgBin, the manager falls back to `wg.exe setconf`.
+- Service install, uninstall, start, and stop require Administrator privileges. The CLI adds hints for 1053, 1058, 1072, access denied, and missing IPC pipe errors.
+
+## Troubleshooting
+
+Inspect Windows network state:
+
+```powershell
+netsh interface ipv4 show addresses
+netsh interface ipv4 show route
+netsh interface ipv4 show dnsservers
+```
+
+Inspect WireGuard state:
+
+```powershell
+wg-quick-win wg show
+```
+
+If `start-service` reports `1058`, the service may be disabled. Repair it with:
+
+```powershell
+wg-quick-win --allow-interactive-ipc install
+wg-quick-win start-service
+```
