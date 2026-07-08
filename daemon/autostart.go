@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/resolver"
@@ -14,6 +15,16 @@ import (
 type InterfaceStarter interface {
 	StartInterface(cfg *wgconfig.InterfaceConfig) error
 }
+
+type progressInterfaceStarter interface {
+	StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, progress func(format string, args ...any)) error
+}
+
+type preflightInterfaceStarter interface {
+	PreflightInterface(cfg *wgconfig.InterfaceConfig) error
+}
+
+type AutoStartReporter func(format string, args ...any)
 
 type resolvingStarter struct {
 	resolver resolver.Resolver
@@ -28,6 +39,11 @@ func newResolvingStarter(res resolver.Resolver, starter InterfaceStarter) Interf
 }
 
 func (s *resolvingStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
+	if preflight, ok := s.starter.(preflightInterfaceStarter); ok {
+		if err := preflight.PreflightInterface(cfg); err != nil {
+			return err
+		}
+	}
 	resolved, err := resolveInterfaceEndpoints(context.Background(), cfg, s.resolver)
 	if err != nil {
 		return err
@@ -35,8 +51,28 @@ func (s *resolvingStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	return s.starter.StartInterface(resolved)
 }
 
+func (s *resolvingStarter) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, progress func(format string, args ...any)) error {
+	if preflight, ok := s.starter.(preflightInterfaceStarter); ok {
+		if err := preflight.PreflightInterface(cfg); err != nil {
+			return err
+		}
+	}
+	resolved, err := resolveInterfaceEndpointsWithReporter(context.Background(), cfg, s.resolver, progress)
+	if err != nil {
+		return err
+	}
+	if starter, ok := s.starter.(progressInterfaceStarter); ok {
+		return starter.StartInterfaceWithProgress(resolved, progress)
+	}
+	return s.starter.StartInterface(resolved)
+}
+
 // StartOnBoot 扫描配置目录并按规则启动接口。
 func StartOnBoot(cfg *wgconfig.GlobalConfig, starter InterfaceStarter) error {
+	return StartOnBootWithReporter(cfg, starter, nil)
+}
+
+func StartOnBootWithReporter(cfg *wgconfig.GlobalConfig, starter InterfaceStarter, reporter AutoStartReporter) error {
 	if cfg == nil {
 		return fmt.Errorf("global config is nil")
 	}
@@ -44,39 +80,50 @@ func StartOnBoot(cfg *wgconfig.GlobalConfig, starter InterfaceStarter) error {
 		return fmt.Errorf("starter is nil")
 	}
 	if !cfg.StartOnBoot.Enabled {
+		reportAutoStart(reporter, "开机启动未启用")
 		return nil
 	}
 
+	reportAutoStart(reporter, "开机启动开始 config_dir=%s only_ifaces=%q skip_ifaces=%q", cfg.StartOnBoot.ConfigDir, cfg.StartOnBoot.OnlyIfaces, cfg.StartOnBoot.SkipIfaces)
+	if len(cfg.StartOnBoot.OnlyIfaces) == 0 {
+		reportAutoStart(reporter, "开机启动警告：only_ifaces 为空，将启动配置目录下所有未被 skip_ifaces 排除的接口")
+	}
 	ifaces, err := wgconfig.ScanInterfaceConfigs(cfg.StartOnBoot.ConfigDir)
 	if err != nil {
 		return err
 	}
+	reportAutoStart(reporter, "开机启动扫描完成 interfaces=%d", len(ifaces))
 
 	for name, icfg := range ifaces {
 		if !cfg.StartOnBoot.ShouldStartOnBoot(name) {
+			reportAutoStart(reporter, "开机启动跳过 interface=%s", name)
 			continue
 		}
 		icfg.Name = name
 
-		if err := startWithRetry(starter, icfg, 3, 200*time.Millisecond); err != nil {
+		reportAutoStart(reporter, "开机启动接口 interface=%s", name)
+		if err := startWithRetry(starter, icfg, 3, 200*time.Millisecond, reporter); err != nil {
 			// 单接口失败不影响其他接口
+			reportAutoStart(reporter, "开机启动接口失败 interface=%s error=%v", name, err)
 			continue
 		}
+		reportAutoStart(reporter, "开机启动接口成功 interface=%s", name)
 	}
 
 	return nil
 }
 
-func startWithRetry(starter InterfaceStarter, cfg *wgconfig.InterfaceConfig, maxRetry int, interval time.Duration) error {
+func startWithRetry(starter InterfaceStarter, cfg *wgconfig.InterfaceConfig, maxRetry int, interval time.Duration, reporter AutoStartReporter) error {
 	if maxRetry <= 0 {
 		maxRetry = 1
 	}
 	var lastErr error
 	for i := 0; i < maxRetry; i++ {
-		if err := starter.StartInterface(cfg); err == nil {
+		if err := startInterface(starter, cfg, reporter); err == nil {
 			return nil
 		} else {
 			lastErr = err
+			reportAutoStart(reporter, "开机启动接口尝试失败 interface=%s attempt=%d/%d error=%v", cfg.Name, i+1, maxRetry, err)
 		}
 		if i < maxRetry-1 {
 			time.Sleep(interval)
@@ -85,7 +132,26 @@ func startWithRetry(starter InterfaceStarter, cfg *wgconfig.InterfaceConfig, max
 	return lastErr
 }
 
+func startInterface(starter InterfaceStarter, cfg *wgconfig.InterfaceConfig, reporter AutoStartReporter) error {
+	if progressStarter, ok := starter.(progressInterfaceStarter); ok {
+		return progressStarter.StartInterfaceWithProgress(cfg, func(format string, args ...any) {
+			reportAutoStart(reporter, format, args...)
+		})
+	}
+	return starter.StartInterface(cfg)
+}
+
+func reportAutoStart(reporter AutoStartReporter, format string, args ...any) {
+	if reporter != nil {
+		reporter(format, args...)
+	}
+}
+
 func resolveInterfaceEndpoints(ctx context.Context, cfg *wgconfig.InterfaceConfig, res resolver.Resolver) (*wgconfig.InterfaceConfig, error) {
+	return resolveInterfaceEndpointsWithReporter(ctx, cfg, res, nil)
+}
+
+func resolveInterfaceEndpointsWithReporter(ctx context.Context, cfg *wgconfig.InterfaceConfig, res resolver.Resolver, reporter AutoStartReporter) (*wgconfig.InterfaceConfig, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("interface config is nil")
 	}
@@ -99,17 +165,60 @@ func resolveInterfaceEndpoints(ctx context.Context, cfg *wgconfig.InterfaceConfi
 		if peer.Endpoint == nil || peer.Endpoint.Zone == "" || !peer.Endpoint.IP.Equal(net.IPv4zero) {
 			continue
 		}
-		ips, err := res.Resolve(ctx, peer.Endpoint.Zone)
+		host := peer.Endpoint.Zone
+		port := peer.Endpoint.Port
+		reportResolveEndpoint(reporter, "endpoint 解析开始 interface=%s peer=%s endpoint=%s", out.Name, shortKey(peer.PublicKey.String()), net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+		ips, err := res.Resolve(ctx, host)
 		if err != nil {
-			return nil, fmt.Errorf("%s resolve %s failed: %w", out.Name, peer.Endpoint.Zone, err)
+			reportResolveEndpoint(reporter, "endpoint 解析失败 interface=%s peer=%s endpoint=%s error=%v", out.Name, shortKey(peer.PublicKey.String()), net.JoinHostPort(host, fmt.Sprintf("%d", port)), err)
+			return nil, fmt.Errorf("%s resolve %s failed: %w", out.Name, host, err)
 		}
 		ip := firstUsableIP(ips)
 		if ip == nil {
-			return nil, fmt.Errorf("%s resolve %s returned no usable IP", out.Name, peer.Endpoint.Zone)
+			reportResolveEndpoint(reporter, "endpoint 解析失败 interface=%s peer=%s endpoint=%s resolved_ips=%s error=no usable IP", out.Name, shortKey(peer.PublicKey.String()), net.JoinHostPort(host, fmt.Sprintf("%d", port)), formatIPs(ips))
+			return nil, fmt.Errorf("%s resolve %s returned no usable IP", out.Name, host)
 		}
-		peer.Endpoint = &net.UDPAddr{IP: ip, Port: peer.Endpoint.Port}
+		peer.Endpoint = &net.UDPAddr{IP: ip, Port: port}
+		reportResolveEndpoint(reporter, "endpoint 解析完成 interface=%s peer=%s endpoint=%s resolved_ips=%s selected=%s", out.Name, shortKey(peer.PublicKey.String()), net.JoinHostPort(host, fmt.Sprintf("%d", port)), formatIPs(ips), formatEndpointAddr(peer.Endpoint))
 	}
 	return out, nil
+}
+
+func reportResolveEndpoint(reporter AutoStartReporter, format string, args ...any) {
+	if reporter != nil {
+		reporter(format, args...)
+	}
+}
+
+func formatIPs(ips []net.IP) string {
+	if len(ips) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		parts = append(parts, ip.String())
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ",")
+}
+
+func formatEndpointAddr(endpoint *net.UDPAddr) string {
+	if endpoint == nil {
+		return "-"
+	}
+	return net.JoinHostPort(endpoint.IP.String(), fmt.Sprintf("%d", endpoint.Port))
+}
+
+func shortKey(key string) string {
+	if len(key) <= 12 {
+		return key
+	}
+	return key[:6] + "..." + key[len(key)-6:]
 }
 
 func cloneInterfaceConfig(cfg *wgconfig.InterfaceConfig) *wgconfig.InterfaceConfig {

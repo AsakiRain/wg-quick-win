@@ -10,6 +10,8 @@ wgbin_flush = false
 [start_on_boot]
 enabled = false
 config_dir = "C:\\opt\\bin\\wg-quick-win\\interfaces"
+# only_ifaces here controls boot startup only. If enabled=true and this list is
+# empty, every interface in config_dir is started unless skip_ifaces excludes it.
 skip_ifaces = []
 only_ifaces = []
 
@@ -17,6 +19,7 @@ only_ifaces = []
 enabled = true
 interval = 60
 handshake_max = 150
+# only_ifaces here controls DDNS monitoring only; it does not limit boot startup.
 skip_ifaces = []
 only_ifaces = []
 
@@ -60,4 +63,10 @@ min_ttl = 60
 [wireguard]
 MTU = 1420
 random_port = true
-default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
+# Optional paths. Empty means auto-detect; non-empty means use exactly this path.
+# Install official WireGuard for Windows first to provide wireguard.exe, wg.exe,
+# and official NT backend components. Userspace WgBin needs wintun.dll from
+# https://www.wintun.net/. default_bin is deprecated and ignored.
+official_bin = ""
+wg_tool = ""
+wintun = ""

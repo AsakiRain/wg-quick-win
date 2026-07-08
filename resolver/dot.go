@@ -74,19 +74,40 @@ func (r *DoTResolver) Resolve(ctx context.Context, host string) ([]net.IP, error
 	current := r.current
 	r.mu.RUnlock()
 
+	var lastErr error
 	// 尝试所有服务器
 	for i := 0; i < len(r.servers); i++ {
 		server := r.servers[(current+i)%len(r.servers)]
-		ips, err := r.resolveWithServer(ctx, host, server)
+		ips, err := r.resolveAllWithServer(ctx, host, server)
 		if err == nil {
 			return ips, nil
 		}
+		lastErr = err
 	}
 
+	if lastErr != nil {
+		return nil, fmt.Errorf("所有 DoT 服务器都失败: %w", lastErr)
+	}
 	return nil, fmt.Errorf("所有 DoT 服务器都失败")
 }
 
-func (r *DoTResolver) resolveWithServer(ctx context.Context, host, server string) ([]net.IP, error) {
+func (r *DoTResolver) resolveAllWithServer(ctx context.Context, host, server string) ([]net.IP, error) {
+	var lastErr error
+	for _, qtype := range []uint16{dnsTypeA, dnsTypeAAAA} {
+		ips, err := r.resolveWithServer(ctx, host, server, qtype)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return ips, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("无 A/AAAA 记录")
+}
+
+func (r *DoTResolver) resolveWithServer(ctx context.Context, host, server string, qtype uint16) ([]net.IP, error) {
 	// 创建 TLS 配置
 	serverName := r.serverName
 	if serverName == "" {
@@ -116,7 +137,7 @@ func (r *DoTResolver) resolveWithServer(ctx context.Context, host, server string
 	conn.SetDeadline(deadline)
 
 	// 构建 DNS 查询
-	query, err := buildDNSQuery(host)
+	query, err := buildDNSQueryType(host, qtype)
 	if err != nil {
 		return nil, err
 	}
@@ -153,8 +174,17 @@ func getServerName(server string) string {
 	return host
 }
 
-// buildDNSQuery 构建 DNS A 记录查询
+const (
+	dnsTypeA    uint16 = 1
+	dnsTypeAAAA uint16 = 28
+)
+
+// buildDNSQuery 构建 DNS A 记录查询。
 func buildDNSQuery(host string) ([]byte, error) {
+	return buildDNSQueryType(host, dnsTypeA)
+}
+
+func buildDNSQueryType(host string, qtype uint16) ([]byte, error) {
 	// DNS 头部
 	header := make([]byte, 12)
 	// ID (2 bytes)
@@ -184,8 +214,8 @@ func buildDNSQuery(host string) ([]byte, error) {
 	}
 	// 结束符
 	question = append(question, 0x00)
-	// 类型：A (2 bytes)
-	question = append(question, 0x00, 0x01)
+	// 类型
+	question = append(question, byte(qtype>>8), byte(qtype))
 	// 类：IN (2 bytes)
 	question = append(question, 0x00, 0x01)
 
@@ -275,10 +305,14 @@ func parseDNSResponse(resp []byte) ([]net.IP, error) {
 			break
 		}
 
-		// 只处理 A 记录
-		if qtype == 1 && rdlength == 4 {
+		switch {
+		case qtype == dnsTypeA && rdlength == 4:
 			ip := make(net.IP, 4)
 			copy(ip, resp[offset:offset+4])
+			ips = append(ips, ip)
+		case qtype == dnsTypeAAAA && rdlength == 16:
+			ip := make(net.IP, 16)
+			copy(ip, resp[offset:offset+16])
 			ips = append(ips, ip)
 		}
 
@@ -286,7 +320,7 @@ func parseDNSResponse(resp []byte) ([]net.IP, error) {
 	}
 
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("无 A 记录")
+		return nil, fmt.Errorf("无 A/AAAA 记录")
 	}
 
 	return ips, nil

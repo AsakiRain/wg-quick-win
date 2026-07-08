@@ -9,7 +9,7 @@ import (
 )
 
 // RunWindowsService 在 Windows SCM 下运行服务。
-func RunWindowsService(s *Service) error {
+func RunWindowsService(s Runner) error {
 	if s == nil {
 		return nil
 	}
@@ -17,7 +17,7 @@ func RunWindowsService(s *Service) error {
 }
 
 type windowsServiceHandler struct {
-	service *Service
+	service Runner
 }
 
 func (h *windowsServiceHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {

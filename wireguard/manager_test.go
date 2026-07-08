@@ -20,6 +20,21 @@ type fakeNetConfig struct {
 	deleted   []string
 }
 
+type commandCall struct {
+	name string
+	args []string
+}
+
+func fakeWintunPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wintun.dll")
+	if err := os.WriteFile(path, []byte("fake"), 0644); err != nil {
+		t.Fatalf("write fake wintun failed: %v", err)
+	}
+	return path
+}
+
 func (f *fakeNetConfig) SetIPAddress(iface, ip, mask string) error {
 	f.addresses = append(f.addresses, iface+" "+ip+" "+mask)
 	return nil
@@ -47,6 +62,7 @@ func (f *fakeNetConfig) SetDNS(iface string, dns []net.IP) error {
 
 func TestWgBinManagerStartStop(t *testing.T) {
 	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
 		inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
@@ -96,15 +112,17 @@ func TestWgBinManagerValidation(t *testing.T) {
 		t.Fatal("nil config should fail")
 	}
 
+	mgr = NewWgBinManager(filepath.Join(t.TempDir(), "missing-wireguard.exe"), "")
 	cfg := &wgconfig.InterfaceConfig{Name: "wg0"}
 	if err := mgr.StartInterface(cfg); err == nil {
-		t.Fatal("missing wgbin should fail")
+		t.Fatal("missing official backend should fail")
 	}
 }
 
 func TestWgBinManagerAppliesLogOptions(t *testing.T) {
 	logDir := t.TempDir()
 	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.SetLogDir(logDir)
 	mgr.SetLogFlush(true)
 
@@ -140,6 +158,7 @@ func TestWgBinManagerAppliesLogOptions(t *testing.T) {
 
 func TestWgBinManagerDuplicateStart(t *testing.T) {
 	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
 		inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
@@ -164,6 +183,7 @@ func TestWgBinManagerDuplicateStart(t *testing.T) {
 
 func TestWgBinManagerAutoCleanupOnExit(t *testing.T) {
 	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
 		inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
@@ -195,6 +215,7 @@ func TestWgBinManagerAutoCleanupOnExit(t *testing.T) {
 func TestWgBinManagerConfiguresNetwork(t *testing.T) {
 	netcfg := &fakeNetConfig{}
 	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.netcfg = netcfg
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
@@ -254,6 +275,7 @@ func TestWgBinManagerConfiguresNetwork(t *testing.T) {
 func TestWgBinManagerSkipsRoutesWhenTableOff(t *testing.T) {
 	netcfg := &fakeNetConfig{}
 	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.netcfg = netcfg
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
@@ -288,6 +310,220 @@ func TestWgBinManagerSkipsRoutesWhenTableOff(t *testing.T) {
 
 	if len(netcfg.routes) != 0 {
 		t.Fatalf("routes should be skipped: %#v", netcfg.routes)
+	}
+}
+
+func TestWgBinManagerStartsOfficialWireGuardTunnelService(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "wireguard.exe")
+	if err := os.WriteFile(bin, []byte("fake"), 0755); err != nil {
+		t.Fatalf("write fake wireguard.exe failed: %v", err)
+	}
+	wgTool := filepath.Join(dir, "wg.exe")
+	if err := os.WriteFile(wgTool, []byte("fake"), 0755); err != nil {
+		t.Fatalf("write fake wg.exe failed: %v", err)
+	}
+
+	var calls []commandCall
+	var tunnelConfig string
+	var setconfConfig string
+	mgr := NewWgBinManager(bin, "")
+	mgr.configDir = filepath.Join(dir, "interfaces")
+	mgr.wgTool = wgTool
+	netcfg := &fakeNetConfig{}
+	mgr.netcfg = netcfg
+	mgr.runCmd = func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, commandCall{name: name, args: append([]string(nil), args...)})
+		if name == wgTool && strings.Join(args, " ") == "show interfaces" {
+			return []byte("wg0\n"), nil
+		}
+		if name == wgTool && len(args) == 3 && args[0] == "setconf" {
+			data, err := os.ReadFile(args[2])
+			if err != nil {
+				t.Fatalf("read setconf config failed: %v", err)
+			}
+			setconfConfig = string(data)
+		}
+		if len(args) == 2 && args[0] == "/installtunnelservice" {
+			data, err := os.ReadFile(args[1])
+			if err != nil {
+				t.Fatalf("read generated tunnel config failed: %v", err)
+			}
+			tunnelConfig = string(data)
+		}
+		return nil, nil
+	}
+
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate private key failed: %v", err)
+	}
+	peerKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate peer key failed: %v", err)
+	}
+	_, addr, _ := net.ParseCIDR("10.0.0.2/24")
+	addr.IP = net.ParseIP("10.0.0.2")
+	_, allowed, _ := net.ParseCIDR("0.0.0.0/0")
+	cfg := &wgconfig.InterfaceConfig{
+		Name:       "wg0",
+		PrivateKey: privateKey,
+		Address:    []net.IPNet{*addr},
+		DNS:        []net.IP{net.ParseIP("1.1.1.1")},
+		MTU:        1400,
+		Peers: []wgconfig.PeerConfig{{
+			PublicKey:  peerKey.PublicKey(),
+			Endpoint:   &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 51820},
+			AllowedIPs: []net.IPNet{*allowed},
+		}},
+	}
+
+	if err := mgr.StartInterface(cfg); err != nil {
+		t.Fatalf("start official tunnel failed: %v", err)
+	}
+	var installCall *commandCall
+	for i := range calls {
+		if calls[i].name == bin && len(calls[i].args) == 2 && calls[i].args[0] == "/installtunnelservice" {
+			installCall = &calls[i]
+			break
+		}
+	}
+	if installCall == nil {
+		t.Fatalf("unexpected install call: %#v", calls)
+	}
+	if !strings.Contains(installCall.args[1], filepath.Join("runtime", "official", "wg0.conf")) {
+		t.Fatalf("official tunnel config should be persistent, got %q", installCall.args[1])
+	}
+	if _, err := os.Stat(installCall.args[1]); err != nil {
+		t.Fatalf("official tunnel config should remain after start: %v", err)
+	}
+	if !strings.Contains(tunnelConfig, "[Interface]") || !strings.Contains(tunnelConfig, "PrivateKey = ") {
+		t.Fatalf("official tunnel config should contain only minimal interface config:\n%s", tunnelConfig)
+	}
+	for _, forbidden := range []string{"Address =", "DNS =", "MTU =", "[Peer]", "Endpoint =", "AllowedIPs =", "PersistentKeepalive", "WgBin", "PreUp", "PostUp", "PreDown", "PostDown"} {
+		if strings.Contains(tunnelConfig, forbidden) {
+			t.Fatalf("official tunnel config should not contain %q:\n%s", forbidden, tunnelConfig)
+		}
+	}
+	for _, want := range []string{
+		"[Interface]",
+		"[Peer]",
+		"Endpoint = 203.0.113.10:51820",
+		"AllowedIPs = 0.0.0.0/0",
+	} {
+		if !strings.Contains(setconfConfig, want) {
+			t.Fatalf("setconf config missing %q:\n%s", want, setconfConfig)
+		}
+	}
+	if len(netcfg.addresses) == 0 || len(netcfg.dns) == 0 || len(netcfg.routes) == 0 {
+		t.Fatalf("official backend should configure Windows network, netcfg=%#v", netcfg)
+	}
+
+	if err := mgr.StopInterface("wg0"); err != nil {
+		t.Fatalf("stop official tunnel failed: %v", err)
+	}
+	var uninstallSeen bool
+	for _, call := range calls {
+		if call.name == bin && strings.Join(call.args, " ") == "/uninstalltunnelservice wg0" {
+			uninstallSeen = true
+			break
+		}
+	}
+	if !uninstallSeen {
+		t.Fatalf("unexpected uninstall call: %#v", calls)
+	}
+	if len(netcfg.deleted) == 0 {
+		t.Fatalf("official backend should delete configured routes on stop")
+	}
+	if _, err := os.Stat(installCall.args[1]); !os.IsNotExist(err) {
+		t.Fatalf("official tunnel config should be removed after stop, stat err=%v", err)
+	}
+}
+
+func TestWgBinManagerAutoFindsOfficialWireGuard(t *testing.T) {
+	dir := t.TempDir()
+	programFiles := filepath.Join(dir, "ProgramFiles")
+	wireGuardDir := filepath.Join(programFiles, "WireGuard")
+	if err := os.MkdirAll(wireGuardDir, 0755); err != nil {
+		t.Fatalf("create WireGuard dir failed: %v", err)
+	}
+	bin := filepath.Join(wireGuardDir, "wireguard.exe")
+	if err := os.WriteFile(bin, []byte("fake"), 0755); err != nil {
+		t.Fatalf("write fake wireguard.exe failed: %v", err)
+	}
+	wgTool := filepath.Join(wireGuardDir, "wg.exe")
+	if err := os.WriteFile(wgTool, []byte("fake"), 0755); err != nil {
+		t.Fatalf("write fake wg.exe failed: %v", err)
+	}
+	t.Setenv("ProgramFiles", programFiles)
+	t.Setenv("ProgramFiles(x86)", filepath.Join(dir, "ProgramFilesX86"))
+	t.Setenv("PATH", "")
+
+	var installSeen bool
+	mgr := NewWgBinManager("", filepath.Join(dir, "interfaces"))
+	mgr.wgTool = wgTool
+	mgr.runCmd = func(name string, args ...string) ([]byte, error) {
+		if name == wgTool && strings.Join(args, " ") == "show interfaces" {
+			return []byte("wg-auto\n"), nil
+		}
+		if name == bin && len(args) == 2 && args[0] == "/installtunnelservice" {
+			installSeen = true
+		}
+		return nil, nil
+	}
+
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate private key failed: %v", err)
+	}
+	cfg := &wgconfig.InterfaceConfig{Name: "wg-auto", PrivateKey: privateKey}
+	if err := mgr.StartInterface(cfg); err != nil {
+		t.Fatalf("start with auto official backend failed: %v", err)
+	}
+	if !installSeen {
+		t.Fatalf("official tunnel install was not called")
+	}
+}
+
+func TestWgBinManagerTreatsExplicitWgBinAsUserspace(t *testing.T) {
+	dir := t.TempDir()
+	explicitBin := filepath.Join(dir, "wireguard.exe")
+	if err := os.WriteFile(explicitBin, []byte("fake"), 0755); err != nil {
+		t.Fatalf("write fake explicit bin failed: %v", err)
+	}
+
+	mgr := NewWgBinManager(explicitBin, "")
+	mgr.SetWintunPath(fakeWintunPath(t))
+	mgr.netcfg = &fakeNetConfig{}
+	var passedBin string
+	mgr.newInstance = func(name, bin string) *WgBinInstance {
+		passedBin = bin
+		inst := NewWgBinInstance(name, os.Args[0])
+		inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
+		inst.Env = []string{"WG_HELPER_PROCESS=1"}
+		return inst
+	}
+	mgr.newUAPI = func(iface string) (*UAPIClient, error) {
+		return NewUAPIClientWithBackend(iface, &mockBackend{})
+	}
+	mgr.runCmd = func(name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "/installtunnelservice" {
+			t.Fatalf("explicit WgBin must not use official tunnel service")
+		}
+		return nil, nil
+	}
+
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate private key failed: %v", err)
+	}
+	cfg := &wgconfig.InterfaceConfig{Name: "wg-userspace", PrivateKey: privateKey, WgBin: explicitBin}
+	if err := mgr.StartInterface(cfg); err != nil {
+		t.Fatalf("start explicit userspace backend failed: %v", err)
+	}
+	defer mgr.StopAll()
+	if passedBin != explicitBin {
+		t.Fatalf("userspace backend should receive explicit WgBin, got %q", passedBin)
 	}
 }
 

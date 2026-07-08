@@ -156,7 +156,6 @@ func (s *Server) HandleConn(ctx context.Context, conn io.ReadWriteCloser) error 
 
 	data, err := s.handler.Handle(streamCtx, req)
 	if err != nil {
-		EmitLog(streamCtx, "error", "request failed: "+err.Error())
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		return writeErrorResponse(conn, req.ID, err)

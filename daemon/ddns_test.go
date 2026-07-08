@@ -13,11 +13,13 @@ import (
 )
 
 type fakeResolver struct {
-	ips map[string][]net.IP
-	err error
+	ips     map[string][]net.IP
+	err     error
+	queries []string
 }
 
 func (r *fakeResolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
+	r.queries = append(r.queries, host)
 	if r.err != nil {
 		return nil, r.err
 	}

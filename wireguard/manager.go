@@ -65,16 +65,20 @@ func (netshConfigurator) SetDNS(iface string, dns []net.IP) error {
 type WgBinManager struct {
 	mu          sync.RWMutex
 	instances   map[string]*WgBinInstance
+	official    map[string]string
+	officialCfg map[string]string
 	hooks       map[string]ifaceHooks
-	defaultBin  string
+	officialBin string
 	configDir   string
 	logDir      string
 	logFlush    bool
+	wintunPath  string
 	discoverWG  bool
 	newInstance func(name, bin string) *WgBinInstance
 	newUAPI     func(iface string) (*UAPIClient, error)
 	netcfg      networkConfigurator
 	wgTool      string
+	runCmd      func(name string, args ...string) ([]byte, error)
 }
 
 // SetLogDir sets the directory used for per-interface WgBin stdout/stderr logs.
@@ -91,6 +95,23 @@ func (m *WgBinManager) SetLogFlush(flush bool) {
 	m.logFlush = flush
 }
 
+// SetWGTool sets the wg.exe path used for status and setconf operations.
+func (m *WgBinManager) SetWGTool(tool string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.TrimSpace(tool) == "" {
+		tool = "wg.exe"
+	}
+	m.wgTool = tool
+}
+
+// SetWintunPath sets an optional wintun.dll path or directory for wireguard-mix.
+func (m *WgBinManager) SetWintunPath(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.wintunPath = path
+}
+
 // SetDiscoverExisting controls whether wg.exe-listed interfaces are included in status/control.
 func (m *WgBinManager) SetDiscoverExisting(discover bool) {
 	m.mu.Lock()
@@ -99,16 +120,21 @@ func (m *WgBinManager) SetDiscoverExisting(discover bool) {
 }
 
 // NewWgBinManager 创建管理器。
-func NewWgBinManager(defaultBin, configDir string) *WgBinManager {
+func NewWgBinManager(officialBin, configDir string) *WgBinManager {
 	return &WgBinManager{
 		instances:   make(map[string]*WgBinInstance),
+		official:    make(map[string]string),
+		officialCfg: make(map[string]string),
 		hooks:       make(map[string]ifaceHooks),
-		defaultBin:  defaultBin,
+		officialBin: officialBin,
 		configDir:   configDir,
 		newInstance: NewWgBinInstance,
 		newUAPI:     NewUAPIClient,
 		netcfg:      netshConfigurator{},
 		wgTool:      "wg.exe",
+		runCmd: func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		},
 	}
 }
 
@@ -117,24 +143,60 @@ func (m *WgBinManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	return m.StartInterfaceWithProgress(cfg, nil)
 }
 
+// PreflightInterface checks backend dependencies without starting the interface.
+func (m *WgBinManager) PreflightInterface(cfg *wgconfig.InterfaceConfig) error {
+	if err := validateInterfaceConfigForStart(cfg); err != nil {
+		return err
+	}
+	if cfg.WgBin == "" {
+		_, err := m.resolveOfficialBin()
+		return err
+	}
+	inst := NewWgBinInstance(cfg.Name, cfg.WgBin)
+	inst.Wintun = m.wintunPath
+	inst.RequireWintun = true
+	return inst.CheckLaunch()
+}
+
 // StartInterfaceWithProgress starts an interface and reports major startup steps.
 func (m *WgBinManager) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, progress func(format string, args ...any)) error {
+	if err := validateInterfaceConfigForStart(cfg); err != nil {
+		return err
+	}
+	if cfg.WgBin == "" {
+		bin, err := m.resolveOfficialBin()
+		if err != nil {
+			return err
+		}
+		reportProgress(progress, "准备官方 NT 接口 interface=%s official_bin=%s", cfg.Name, bin)
+		return m.startOfficialTunnelWithProgress(cfg, bin, progress)
+	}
+	reportProgress(progress, "准备 userspace 接口 interface=%s wgbin=%s", cfg.Name, cfg.WgBin)
+	return m.startUserspaceInterfaceWithProgress(cfg, cfg.WgBin, progress)
+}
+
+func validateInterfaceConfigForStart(cfg *wgconfig.InterfaceConfig) error {
 	if cfg == nil {
 		return errors.New("interface config is nil")
 	}
 	if cfg.Name == "" {
 		return errors.New("interface name is required")
 	}
+	return nil
+}
 
-	bin := cfg.WgBin
-	if bin == "" {
-		bin = m.defaultBin
+func (m *WgBinManager) resolveOfficialBin() (string, error) {
+	if m.officialBin != "" {
+		return resolveExecutable(m.officialBin)
 	}
-	if bin == "" {
-		return fmt.Errorf("no wgbin configured for interface %s", cfg.Name)
+	bin, err := findDefaultWireGuardBin()
+	if err != nil {
+		return "", fmt.Errorf("未配置 official_bin，且未能自动找到官方 WireGuard: %w", err)
 	}
-	reportProgress(progress, "wireguard: preparing interface=%s wgbin=%s", cfg.Name, bin)
+	return bin, nil
+}
 
+func (m *WgBinManager) startUserspaceInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, bin string, progress func(format string, args ...any)) error {
 	m.mu.Lock()
 	if _, exists := m.instances[cfg.Name]; exists {
 		m.mu.Unlock()
@@ -144,6 +206,8 @@ func (m *WgBinManager) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig,
 	if m.logDir != "" {
 		inst.LogFile = filepath.Join(m.logDir, cfg.Name+".log")
 	}
+	inst.Wintun = m.wintunPath
+	inst.RequireWintun = true
 	inst.LogFlush = m.logFlush
 	m.instances[cfg.Name] = inst
 	m.hooks[cfg.Name] = ifaceHooks{preDown: append([]string{}, cfg.PreDown...), postDown: append([]string{}, cfg.PostDown...)}
@@ -154,22 +218,27 @@ func (m *WgBinManager) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig,
 		return err
 	}
 
-	reportProgress(progress, "wireguard: starting WgBin process interface=%s", cfg.Name)
+	if err := inst.CheckLaunch(); err != nil {
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+
+	reportProgress(progress, "启动 WgBin 进程 interface=%s", cfg.Name)
 	if err := inst.Start(context.Background()); err != nil {
 		m.cleanupInstance(cfg.Name)
 		return err
 	}
-	reportProgress(progress, "wireguard: WgBin process started interface=%s", cfg.Name)
+	reportProgress(progress, "WgBin 进程已启动 interface=%s", cfg.Name)
 
-	reportProgress(progress, "wireguard: applying WireGuard config interface=%s", cfg.Name)
+	reportProgress(progress, "写入 WireGuard 配置 interface=%s", cfg.Name)
 	if err := m.applyWireGuardConfigWithProgress(cfg, 5*time.Second, progress); err != nil {
 		_ = inst.Stop(2 * time.Second)
 		m.cleanupInstance(cfg.Name)
 		return err
 	}
-	reportProgress(progress, "wireguard: WireGuard config applied interface=%s", cfg.Name)
+	reportProgress(progress, "WireGuard 配置已写入 interface=%s", cfg.Name)
 
-	reportProgress(progress, "wireguard: configuring Windows network interface=%s", cfg.Name)
+	reportProgress(progress, "配置 Windows 网络 interface=%s", cfg.Name)
 	routes, err := m.configureNetwork(cfg)
 	if err != nil {
 		_ = inst.Stop(2 * time.Second)
@@ -182,7 +251,7 @@ func (m *WgBinManager) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig,
 		m.hooks[cfg.Name] = h
 	}
 	m.mu.Unlock()
-	reportProgress(progress, "wireguard: Windows network configured interface=%s routes=%d", cfg.Name, len(routes))
+	reportProgress(progress, "Windows 网络已配置 interface=%s routes=%d", cfg.Name, len(routes))
 
 	if err := ExecuteHook(cfg.PostUp, cfg.Name); err != nil {
 		_ = inst.Stop(2 * time.Second)
@@ -204,29 +273,106 @@ func (m *WgBinManager) StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig,
 	return nil
 }
 
+func (m *WgBinManager) startOfficialTunnelWithProgress(cfg *wgconfig.InterfaceConfig, bin string, progress func(format string, args ...any)) error {
+	m.mu.Lock()
+	if _, exists := m.instances[cfg.Name]; exists {
+		m.mu.Unlock()
+		return fmt.Errorf("interface %s already running", cfg.Name)
+	}
+	if _, exists := m.official[cfg.Name]; exists {
+		m.mu.Unlock()
+		return fmt.Errorf("interface %s already running", cfg.Name)
+	}
+	m.official[cfg.Name] = bin
+	m.hooks[cfg.Name] = ifaceHooks{preDown: append([]string{}, cfg.PreDown...), postDown: append([]string{}, cfg.PostDown...)}
+	m.mu.Unlock()
+
+	if err := ExecuteHook(cfg.PreUp, cfg.Name); err != nil {
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+
+	path := m.officialTunnelConfigPath(cfg.Name)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	if err := os.WriteFile(path, []byte(formatOfficialTunnelConfig(cfg)), 0600); err != nil {
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	m.mu.Lock()
+	m.officialCfg[cfg.Name] = path
+	m.mu.Unlock()
+
+	reportProgress(progress, "安装官方 tunnel service interface=%s config=%s", cfg.Name, path)
+	out, err := m.runCommand(bin, "/installtunnelservice", path)
+	if err != nil {
+		m.cleanupInstance(cfg.Name)
+		return formatCommandError("wireguard.exe /installtunnelservice 失败", err, out)
+	}
+	reportProgress(progress, "官方 tunnel service 已安装 interface=%s", cfg.Name)
+	if err := m.waitOfficialTunnelRunning(cfg.Name, 10*time.Second); err != nil {
+		_ = m.stopOfficialTunnel(cfg.Name, bin)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	reportProgress(progress, "官方 tunnel service 已运行 interface=%s", cfg.Name)
+
+	reportProgress(progress, "写入 WireGuard 配置 interface=%s", cfg.Name)
+	if err := m.applyWireGuardConfigWithProgress(cfg, 5*time.Second, progress); err != nil {
+		_ = m.stopOfficialTunnel(cfg.Name, bin)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	reportProgress(progress, "WireGuard 配置已写入 interface=%s", cfg.Name)
+
+	reportProgress(progress, "配置 Windows 网络 interface=%s", cfg.Name)
+	routes, err := m.configureNetwork(cfg)
+	if err != nil {
+		_ = m.stopOfficialTunnel(cfg.Name, bin)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	m.mu.Lock()
+	if h, ok := m.hooks[cfg.Name]; ok {
+		h.routes = routes
+		m.hooks[cfg.Name] = h
+	}
+	m.mu.Unlock()
+	reportProgress(progress, "Windows 网络已配置 interface=%s routes=%d", cfg.Name, len(routes))
+
+	if err := ExecuteHook(cfg.PostUp, cfg.Name); err != nil {
+		_ = m.stopOfficialTunnel(cfg.Name, bin)
+		m.cleanupInstance(cfg.Name)
+		return err
+	}
+	return nil
+}
+
 func (m *WgBinManager) applyWireGuardConfig(cfg *wgconfig.InterfaceConfig, timeout time.Duration) error {
 	return m.applyWireGuardConfigWithProgress(cfg, timeout, nil)
 }
 
 func (m *WgBinManager) applyWireGuardConfigWithProgress(cfg *wgconfig.InterfaceConfig, timeout time.Duration, progress func(format string, args ...any)) error {
 	if cfg.HasDomainEndpoint() {
-		return fmt.Errorf("domain endpoints must be resolved before starting interface %s", cfg.Name)
+		return fmt.Errorf("接口 %s 启动前必须先解析域名 endpoint", cfg.Name)
 	}
 
-	reportProgress(progress, "wireguard: trying UAPI interface=%s", cfg.Name)
+	reportProgress(progress, "尝试通过 UAPI 配置 interface=%s", cfg.Name)
 	uapi, err := m.connectUAPI(cfg.Name, timeout)
 	if err == nil {
 		defer uapi.Close()
 		if err := setConfigWithRetry(uapi, interfaceToWGConfig(cfg), timeout); err == nil {
-			reportProgress(progress, "wireguard: configured via UAPI interface=%s", cfg.Name)
+			reportProgress(progress, "已通过 UAPI 配置 interface=%s", cfg.Name)
 			return nil
 		} else {
-			reportProgress(progress, "wireguard: UAPI set failed interface=%s error=%v", cfg.Name, err)
+			reportProgress(progress, "UAPI 配置失败 interface=%s error=%v", cfg.Name, err)
 		}
 	} else {
-		reportProgress(progress, "wireguard: UAPI unavailable interface=%s error=%v", cfg.Name, err)
+		reportProgress(progress, "UAPI 不可用 interface=%s error=%v", cfg.Name, err)
 	}
-	reportProgress(progress, "wireguard: falling back to wg.exe setconf interface=%s", cfg.Name)
+	reportProgress(progress, "回退到 wg.exe setconf interface=%s", cfg.Name)
 	return m.setConfWithWGToolRetry(cfg, timeout)
 }
 
@@ -255,7 +401,7 @@ func (m *WgBinManager) setConfWithWGToolRetry(cfg *wgconfig.InterfaceConfig, tim
 func (m *WgBinManager) setConfWithWGTool(cfg *wgconfig.InterfaceConfig) error {
 	tool, err := resolveWGTool(m.wgTool)
 	if err != nil {
-		return fmt.Errorf("wg tool %q not found: %w", m.wgTool, err)
+		return fmt.Errorf("找不到 wg 工具 %q: %w", m.wgTool, err)
 	}
 
 	dir, err := os.MkdirTemp("", "wg-quick-win-*")
@@ -269,15 +415,29 @@ func (m *WgBinManager) setConfWithWGTool(cfg *wgconfig.InterfaceConfig) error {
 		return err
 	}
 
-	out, err := exec.Command(tool, "setconf", cfg.Name, path).CombinedOutput()
+	out, err := m.runCommand(tool, "setconf", cfg.Name, path)
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("wg setconf failed: %w: %s", err, msg)
-		}
-		return fmt.Errorf("wg setconf failed: %w", err)
+		return formatCommandError("wg setconf 失败", err, out)
 	}
 	return nil
+}
+
+func (m *WgBinManager) runCommand(name string, args ...string) ([]byte, error) {
+	if m.runCmd != nil {
+		return m.runCmd(name, args...)
+	}
+	return exec.Command(name, args...).CombinedOutput()
+}
+
+func (m *WgBinManager) officialTunnelConfigPath(name string) string {
+	base := filepath.Dir(m.configDir)
+	if m.configDir == "" || base == "." {
+		base = filepath.Join(os.Getenv("ProgramData"), "wg-quick-win")
+		if base == "" {
+			base = os.TempDir()
+		}
+	}
+	return filepath.Join(base, "runtime", "official", name+".conf")
 }
 
 func resolveWGTool(tool string) (string, error) {
@@ -302,6 +462,36 @@ func resolveWGTool(tool string) (string, error) {
 	return "", fmt.Errorf("%s not found", tool)
 }
 
+func findDefaultWireGuardBin() (string, error) {
+	return findExecutableInSearchPath("wireguard.exe", []string{
+		filepath.Join(os.Getenv("ProgramFiles"), "WireGuard"),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), "WireGuard"),
+	})
+}
+
+func findExecutableInSearchPath(name string, first []string) (string, error) {
+	var dirs []string
+	dirs = append(dirs, first...)
+	dirs = append(dirs, filepath.SplitList(os.Getenv("PATH"))...)
+	seen := map[string]bool{}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		candidate := filepath.Join(clean, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%s not found in PATH or standard WireGuard install directories", name)
+}
+
 // RunWGTool runs wg.exe with the provided raw arguments and returns combined output.
 func RunWGTool(tool string, args []string) (string, error) {
 	if tool == "" {
@@ -317,9 +507,9 @@ func RunWGTool(tool string, args []string) (string, error) {
 	if err != nil {
 		msg := strings.TrimSpace(text)
 		if msg != "" {
-			return text, fmt.Errorf("wg %v failed: %w: %s", args, err, msg)
+			return text, fmt.Errorf("wg %v 执行失败: %w: %s", args, err, msg)
 		}
-		return text, fmt.Errorf("wg %v failed: %w", args, err)
+		return text, fmt.Errorf("wg %v 执行失败: %w", args, err)
 	}
 	return text, nil
 }
@@ -330,6 +520,18 @@ func listWGToolInterfaces(tool string) ([]string, error) {
 		return nil, err
 	}
 	return strings.Fields(out), nil
+}
+
+func (m *WgBinManager) listWGToolInterfaces() ([]string, error) {
+	tool, err := resolveWGTool(m.wgTool)
+	if err != nil {
+		return nil, err
+	}
+	out, err := m.runCommand(tool, "show", "interfaces")
+	if err != nil {
+		return nil, formatCommandError("wg show interfaces 失败", err, out)
+	}
+	return strings.Fields(string(out)), nil
 }
 
 func formatWGSetConf(cfg *wgconfig.InterfaceConfig) string {
@@ -370,6 +572,15 @@ func formatWGSetConf(cfg *wgconfig.InterfaceConfig) string {
 		}
 		b.WriteString("\n")
 	}
+	return b.String()
+}
+
+func formatOfficialTunnelConfig(cfg *wgconfig.InterfaceConfig) string {
+	var b strings.Builder
+	b.WriteString("[Interface]\n")
+	b.WriteString("PrivateKey = ")
+	b.WriteString(cfg.PrivateKey.String())
+	b.WriteString("\n")
 	return b.String()
 }
 
@@ -473,8 +684,27 @@ func (m *WgBinManager) configureNetwork(cfg *wgconfig.InterfaceConfig) ([]string
 func (m *WgBinManager) StopInterface(name string) error {
 	m.mu.RLock()
 	inst, ok := m.instances[name]
+	officialBin, official := m.official[name]
 	h := m.hooks[name]
 	m.mu.RUnlock()
+	if official {
+		if err := ExecuteHook(h.preDown, name); err != nil {
+			return err
+		}
+		for _, route := range h.routes {
+			if m.netcfg != nil {
+				_ = m.netcfg.DeleteRoute(route, name)
+			}
+		}
+		if err := m.stopOfficialTunnel(name, officialBin); err != nil {
+			return err
+		}
+		if err := ExecuteHook(h.postDown, name); err != nil {
+			return err
+		}
+		m.cleanupInstance(name)
+		return nil
+	}
 	if !ok {
 		return m.stopDiscoveredInterface(name)
 	}
@@ -530,7 +760,11 @@ func (m *WgBinManager) stopDiscoveredInterface(name string) error {
 			_ = m.netcfg.DeleteRoute(route, name)
 		}
 	}
-	if err := stopInterfaceProcessByName(name); err != nil {
+	if bin := m.officialBinForConfiguredInterface(name); bin != "" {
+		if err := m.stopOfficialTunnel(name, bin); err != nil {
+			return err
+		}
+	} else if err := stopInterfaceProcessByName(name); err != nil {
 		return err
 	}
 	if err := ExecuteHook(h.postDown, name); err != nil {
@@ -539,8 +773,39 @@ func (m *WgBinManager) stopDiscoveredInterface(name string) error {
 	return nil
 }
 
+func (m *WgBinManager) stopOfficialTunnel(name, bin string) error {
+	resolvedBin, err := resolveExecutable(bin)
+	if err != nil {
+		return err
+	}
+	out, err := m.runCommand(resolvedBin, "/uninstalltunnelservice", name)
+	if err != nil {
+		return formatCommandError("wireguard.exe /uninstalltunnelservice 失败", err, out)
+	}
+	m.mu.RLock()
+	path := m.officialCfg[name]
+	m.mu.RUnlock()
+	if path != "" {
+		_ = os.Remove(path)
+	}
+	return nil
+}
+
+func (m *WgBinManager) officialBinForConfiguredInterface(name string) string {
+	if m.configDir != "" {
+		cfg, err := wgconfig.ParseInterfaceConfig(filepath.Join(m.configDir, name+".conf"))
+		if err == nil && cfg.WgBin != "" {
+			return ""
+		}
+	}
+	if bin, err := m.resolveOfficialBin(); err == nil {
+		return bin
+	}
+	return ""
+}
+
 func (m *WgBinManager) wgToolInterfaceExists(name string) bool {
-	ifaces, err := listWGToolInterfaces(m.wgTool)
+	ifaces, err := m.listWGToolInterfaces()
 	if err != nil {
 		return false
 	}
@@ -550,6 +815,58 @@ func (m *WgBinManager) wgToolInterfaceExists(name string) bool {
 		}
 	}
 	return false
+}
+
+func (m *WgBinManager) waitOfficialTunnelRunning(name string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastState string
+	for {
+		if m.officialTunnelRunning(name) {
+			return nil
+		}
+		if state, err := m.officialTunnelServiceState(name); err == nil && state != "" {
+			lastState = state
+		}
+		if time.Now().After(deadline) {
+			if lastState != "" {
+				return fmt.Errorf("官方 WireGuard tunnel %s 在超时前没有进入运行状态；service state=%s", name, lastState)
+			}
+			return fmt.Errorf("官方 WireGuard tunnel %s 在超时前没有进入运行状态", name)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func (m *WgBinManager) officialTunnelRunning(name string) bool {
+	if m.wgToolInterfaceExists(name) {
+		return true
+	}
+	state, err := m.officialTunnelServiceState(name)
+	return err == nil && state == "RUNNING"
+}
+
+func (m *WgBinManager) officialTunnelServiceState(name string) (string, error) {
+	if runtime.GOOS != "windows" {
+		return "", nil
+	}
+	out, err := m.runCommand("sc.exe", "query", officialTunnelServiceName(name))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "STATE") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				return strings.ToUpper(fields[len(fields)-1]), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func officialTunnelServiceName(name string) string {
+	return "WireGuardTunnel$" + name
 }
 
 func stopInterfaceProcessByName(name string) error {
@@ -566,9 +883,9 @@ func stopInterfaceProcessByName(name string) error {
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
-			return fmt.Errorf("stop discovered interface %s failed: %w: %s", name, err, msg)
+			return fmt.Errorf("停止已发现接口 %s 失败: %w: %s", name, err, msg)
 		}
-		return fmt.Errorf("stop discovered interface %s failed: %w", name, err)
+		return fmt.Errorf("停止已发现接口 %s 失败: %w", name, err)
 	}
 	return nil
 }
@@ -576,6 +893,8 @@ func stopInterfaceProcessByName(name string) error {
 func (m *WgBinManager) cleanupInstance(name string) {
 	m.mu.Lock()
 	delete(m.instances, name)
+	delete(m.official, name)
+	delete(m.officialCfg, name)
 	delete(m.hooks, name)
 	m.mu.Unlock()
 }
@@ -592,13 +911,19 @@ func (m *WgBinManager) GetStatus(name string) (*Status, error) {
 			WgBin:   inst.BinPath,
 		}, nil
 	}
+	m.mu.RLock()
+	officialBin, official := m.official[name]
+	m.mu.RUnlock()
+	if official {
+		return &Status{Name: name, Running: m.officialTunnelRunning(name), WgBin: officialBin}, nil
+	}
 
 	if m.shouldDiscoverExisting() {
-		ifaces, err := listWGToolInterfaces(m.wgTool)
+		ifaces, err := m.listWGToolInterfaces()
 		if err == nil {
 			for _, iface := range ifaces {
 				if iface == name {
-					return &Status{Name: name, Running: true, WgBin: m.defaultBin}, nil
+					return &Status{Name: name, Running: true, WgBin: m.officialBin}, nil
 				}
 			}
 		}
@@ -669,8 +994,9 @@ func (m *WgBinManager) GetPeerEndpoint(iface string, peer wgtypes.Key) (*net.UDP
 func (m *WgBinManager) interfaceKnown(iface string) bool {
 	m.mu.RLock()
 	_, ok := m.instances[iface]
+	_, official := m.official[iface]
 	m.mu.RUnlock()
-	if ok {
+	if ok || official {
 		return true
 	}
 	if !m.shouldDiscoverExisting() {
@@ -686,10 +1012,13 @@ func (m *WgBinManager) ListInterfaces() []string {
 	for name := range m.instances {
 		outSet[name] = true
 	}
+	for name := range m.official {
+		outSet[name] = true
+	}
 	m.mu.RUnlock()
 
 	if m.shouldDiscoverExisting() {
-		ifaces, err := listWGToolInterfaces(m.wgTool)
+		ifaces, err := m.listWGToolInterfaces()
 		if err == nil {
 			for _, name := range ifaces {
 				outSet[name] = true
@@ -703,6 +1032,14 @@ func (m *WgBinManager) ListInterfaces() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func formatCommandError(prefix string, err error, out []byte) error {
+	msg := strings.TrimSpace(string(out))
+	if msg != "" {
+		return fmt.Errorf("%s: %w: %s", prefix, err, msg)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 func (m *WgBinManager) shouldDiscoverExisting() bool {

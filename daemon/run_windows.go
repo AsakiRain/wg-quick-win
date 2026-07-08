@@ -4,6 +4,8 @@ package daemon
 
 import "fmt"
 
+var runWindowsService = RunWindowsService
+
 // RunServiceFromConfig loads runtime dependencies and runs under Windows SCM.
 func RunServiceFromConfig(configPath string) error {
 	return RunServiceFromConfigWithOptions(configPath, RuntimeOptions{})
@@ -17,11 +19,11 @@ func RunServiceFromConfigWithOptions(configPath string, opts RuntimeOptions) err
 	}
 	defer rt.Close()
 
-	component, err := buildServiceComponent(rt)
+	d, err := BuildDaemon(rt)
 	if err != nil {
 		return err
 	}
-	return RunWindowsService(NewService(component))
+	return runWindowsService(d)
 }
 
 // RunConsoleFromConfig runs the daemon in the foreground for debugging.

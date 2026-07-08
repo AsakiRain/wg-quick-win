@@ -29,6 +29,10 @@ type progressInterfaceManager interface {
 	StartInterfaceWithProgress(cfg *wgconfig.InterfaceConfig, progress func(format string, args ...any)) error
 }
 
+type preflightInterfaceManager interface {
+	PreflightInterface(cfg *wgconfig.InterfaceConfig) error
+}
+
 // IPCHandler routes IPC requests to daemon runtime dependencies.
 type IPCHandler struct {
 	cfg      *wgconfig.GlobalConfig
@@ -119,39 +123,50 @@ func (h *IPCHandler) handleWG(ctx context.Context, raw json.RawMessage) (any, er
 			return nil, err
 		}
 	}
-	h.progress(ctx, "wg: running wg.exe args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
-	out, err := wireguard.RunWGTool("wg.exe", opts.Args)
+	tool := "wg.exe"
+	if h.cfg != nil && h.cfg.WireGuard.WGTool != "" {
+		tool = h.cfg.WireGuard.WGTool
+	}
+	h.progress(ctx, "wg: 调用 wg.exe tool=%s args=%s", tool, emptyPlaceholder(strings.Join(opts.Args, " ")))
+	out, err := wireguard.RunWGTool(tool, opts.Args)
 	if err != nil {
-		h.progress(ctx, "wg: failed args=%s error=%v", emptyPlaceholder(strings.Join(opts.Args, " ")), err)
+		h.progress(ctx, "wg: 调用失败 args=%s error=%v", emptyPlaceholder(strings.Join(opts.Args, " ")), err)
 		return map[string]string{"output": out}, err
 	}
-	h.progress(ctx, "wg: completed args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
+	h.progress(ctx, "wg: 调用完成 args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
 	return map[string]string{"output": out}, nil
 }
 
 func (h *IPCHandler) handleUp(ctx context.Context, iface string) (any, error) {
-	h.progress(ctx, "up: loading interface config interface=%s", iface)
+	h.progress(ctx, "up: 读取接口配置 interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
-		h.progress(ctx, "up: failed to load interface config interface=%s error=%v", iface, err)
+		h.progress(ctx, "up: 读取接口配置失败 interface=%s error=%v", iface, err)
 		return nil, err
 	}
 	wgbin := cfg.WgBin
 	if wgbin == "" && h.cfg != nil {
-		wgbin = h.cfg.WireGuard.DefaultBin
+		wgbin = h.cfg.WireGuard.OfficialBin
 	}
-	h.progress(ctx, "up: resolving peer endpoints interface=%s", cfg.Name)
-	startCfg, err := resolveInterfaceEndpoints(ctx, cfg, h.resolver)
+	h.progress(ctx, "up: 检查启动依赖 interface=%s wgbin=%s", cfg.Name, emptyPlaceholder(wgbin))
+	if err := h.preflightInterface(cfg); err != nil {
+		h.progress(ctx, "up: 启动依赖检查失败 interface=%s error=%v", cfg.Name, err)
+		return nil, err
+	}
+	h.progress(ctx, "up: 解析 peer endpoint interface=%s", cfg.Name)
+	startCfg, err := resolveInterfaceEndpointsWithReporter(ctx, cfg, h.resolver, func(format string, args ...any) {
+		h.progress(ctx, "up: "+format, args...)
+	})
 	if err != nil {
-		h.progress(ctx, "up: endpoint resolution failed interface=%s error=%v", cfg.Name, err)
+		h.progress(ctx, "up: 解析 endpoint 失败 interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	h.progress(ctx, "up: starting interface interface=%s wgbin=%s", cfg.Name, emptyPlaceholder(wgbin))
-	if err := h.startInterface(ctx, startCfg); err != nil {
-		h.progress(ctx, "up: start failed interface=%s error=%v", cfg.Name, err)
+	h.progress(ctx, "up: 交给 WireGuard 管理器 interface=%s wgbin=%s", cfg.Name, emptyPlaceholder(wgbin))
+	if err := h.startInterface(ctx, "up", startCfg); err != nil {
+		h.progress(ctx, "up: 启动失败 interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	h.progress(ctx, "up: interface started interface=%s", cfg.Name)
+	h.progress(ctx, "up: 接口已启动 interface=%s", cfg.Name)
 	return h.statusFor(cfg.Name)
 }
 
@@ -159,12 +174,12 @@ func (h *IPCHandler) handleDown(ctx context.Context, iface string) error {
 	if iface == "" {
 		return errors.New("interface is required")
 	}
-	h.progress(ctx, "down: stopping interface=%s", iface)
+	h.progress(ctx, "down: 停止接口 interface=%s", iface)
 	if err := h.manager.StopInterface(iface); err != nil {
-		h.progress(ctx, "down: stop failed interface=%s error=%v", iface, err)
+		h.progress(ctx, "down: 停止失败 interface=%s error=%v", iface, err)
 		return err
 	}
-	h.progress(ctx, "down: interface stopped interface=%s", iface)
+	h.progress(ctx, "down: 接口已停止 interface=%s", iface)
 	return nil
 }
 
@@ -186,32 +201,40 @@ func (h *IPCHandler) handleStatus(iface string) (any, error) {
 }
 
 func (h *IPCHandler) handleSync(ctx context.Context, iface string) (any, error) {
-	h.progress(ctx, "sync: loading interface config interface=%s", iface)
+	h.progress(ctx, "sync: 读取接口配置 interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
-		h.progress(ctx, "sync: failed to load interface config interface=%s error=%v", iface, err)
+		h.progress(ctx, "sync: 读取接口配置失败 interface=%s error=%v", iface, err)
+		return nil, err
+	}
+
+	h.progress(ctx, "sync: 检查启动依赖 interface=%s", cfg.Name)
+	if err := h.preflightInterface(cfg); err != nil {
+		h.progress(ctx, "sync: 启动依赖检查失败 interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
 
 	if _, err := h.manager.GetStatus(cfg.Name); err == nil {
-		h.progress(ctx, "sync: stopping existing interface interface=%s", cfg.Name)
+		h.progress(ctx, "sync: 停止现有接口 interface=%s", cfg.Name)
 		if err := h.manager.StopInterface(cfg.Name); err != nil {
-			h.progress(ctx, "sync: stop failed interface=%s error=%v", cfg.Name, err)
+			h.progress(ctx, "sync: 停止失败 interface=%s error=%v", cfg.Name, err)
 			return nil, err
 		}
 	}
-	h.progress(ctx, "sync: resolving peer endpoints interface=%s", cfg.Name)
-	startCfg, err := resolveInterfaceEndpoints(ctx, cfg, h.resolver)
+	h.progress(ctx, "sync: 解析 peer endpoint interface=%s", cfg.Name)
+	startCfg, err := resolveInterfaceEndpointsWithReporter(ctx, cfg, h.resolver, func(format string, args ...any) {
+		h.progress(ctx, "sync: "+format, args...)
+	})
 	if err != nil {
-		h.progress(ctx, "sync: endpoint resolution failed interface=%s error=%v", cfg.Name, err)
+		h.progress(ctx, "sync: 解析 endpoint 失败 interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	h.progress(ctx, "sync: starting interface interface=%s", cfg.Name)
-	if err := h.startInterface(ctx, startCfg); err != nil {
-		h.progress(ctx, "sync: start failed interface=%s error=%v", cfg.Name, err)
+	h.progress(ctx, "sync: 交给 WireGuard 管理器 interface=%s", cfg.Name)
+	if err := h.startInterface(ctx, "sync", startCfg); err != nil {
+		h.progress(ctx, "sync: 启动失败 interface=%s error=%v", cfg.Name, err)
 		return nil, err
 	}
-	h.progress(ctx, "sync: interface reloaded interface=%s", cfg.Name)
+	h.progress(ctx, "sync: 接口已重载 interface=%s", cfg.Name)
 	return h.statusFor(cfg.Name)
 }
 
@@ -226,24 +249,24 @@ func (h *IPCHandler) handleDDNSForceUpdate(ctx context.Context, iface string) (a
 	}
 
 	if iface != "" {
-		h.progress(ctx, "ddns-update: checking interface=%s", iface)
+		h.progress(ctx, "ddns-update: 检查接口 interface=%s", iface)
 		cfg, err := h.loadInterface(iface)
 		if err != nil {
-			h.progress(ctx, "ddns-update: failed to load interface config interface=%s error=%v", iface, err)
+			h.progress(ctx, "ddns-update: 读取接口配置失败 interface=%s error=%v", iface, err)
 			return nil, err
 		}
 		if err := monitor.AddInterface(cfg); err != nil {
 			return nil, err
 		}
 		results, err := monitor.CheckOnceWithResults(ctx)
-		h.progress(ctx, "ddns-update: completed interface=%s results=%d", iface, len(results))
+		h.progress(ctx, "ddns-update: 检查完成 interface=%s results=%d", iface, len(results))
 		return map[string]string{"output": formatDDNSResults(results)}, ignoreResultErrors(results, err)
 	}
 
-	h.progress(ctx, "ddns-update: checking all configured interfaces")
+	h.progress(ctx, "ddns-update: 检查所有已配置接口")
 	ifaces, err := wgconfig.ScanInterfaceConfigs(h.cfg.StartOnBoot.ConfigDir)
 	if err != nil {
-		h.progress(ctx, "ddns-update: failed to scan interface configs error=%v", err)
+		h.progress(ctx, "ddns-update: 扫描接口配置失败 error=%v", err)
 		return nil, err
 	}
 	for name, cfg := range ifaces {
@@ -253,7 +276,7 @@ func (h *IPCHandler) handleDDNSForceUpdate(ctx context.Context, iface string) (a
 		}
 	}
 	results, err := monitor.CheckOnceWithResults(ctx)
-	h.progress(ctx, "ddns-update: completed all interfaces results=%d", len(results))
+	h.progress(ctx, "ddns-update: 全部检查完成 results=%d", len(results))
 	return map[string]string{"output": formatDDNSResults(results)}, ignoreResultErrors(results, err)
 }
 
@@ -308,13 +331,21 @@ func (h *IPCHandler) progress(ctx context.Context, format string, args ...any) {
 	ipc.EmitLog(ctx, "info", msg)
 }
 
-func (h *IPCHandler) startInterface(ctx context.Context, cfg *wgconfig.InterfaceConfig) error {
+func (h *IPCHandler) startInterface(ctx context.Context, op string, cfg *wgconfig.InterfaceConfig) error {
 	if starter, ok := h.manager.(progressInterfaceManager); ok {
 		return starter.StartInterfaceWithProgress(cfg, func(format string, args ...any) {
-			h.progress(ctx, format, args...)
+			msg := fmt.Sprintf(format, args...)
+			h.progress(ctx, "%s: %s", op, msg)
 		})
 	}
 	return h.manager.StartInterface(cfg)
+}
+
+func (h *IPCHandler) preflightInterface(cfg *wgconfig.InterfaceConfig) error {
+	if preflight, ok := h.manager.(preflightInterfaceManager); ok {
+		return preflight.PreflightInterface(cfg)
+	}
+	return nil
 }
 
 func describeIPCRequest(req *ipc.Request) string {

@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
@@ -27,6 +29,18 @@ func (f *fakeStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 		return errors.New("fail once")
 	}
 	f.configs = append(f.configs, cfg)
+	return nil
+}
+
+type fakePreflightStarter struct {
+	err error
+}
+
+func (f *fakePreflightStarter) PreflightInterface(cfg *wgconfig.InterfaceConfig) error {
+	return f.err
+}
+
+func (f *fakePreflightStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	return nil
 }
 
@@ -71,6 +85,48 @@ func TestStartOnBootRetry(t *testing.T) {
 	}
 }
 
+func TestStartOnBootReportsFailures(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.Enabled = true
+	cfg.StartOnBoot.ConfigDir = dir
+
+	var logs []string
+	st := &fakeStarter{fail: map[string]int{"wg0": 3}}
+	err := StartOnBootWithReporter(cfg, st, func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	if err != nil {
+		t.Fatalf("StartOnBoot should ignore single interface failures: %v", err)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "开机启动接口失败 interface=wg0") {
+		t.Fatalf("failure should be reported, got logs:\n%s", joined)
+	}
+}
+
+func TestStartOnBootWarnsWhenOnlyIfacesEmpty(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.Enabled = true
+	cfg.StartOnBoot.ConfigDir = dir
+
+	var logs []string
+	if err := StartOnBootWithReporter(cfg, &fakeStarter{}, func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}); err != nil {
+		t.Fatalf("StartOnBoot failed: %v", err)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "only_ifaces 为空") {
+		t.Fatalf("empty only_ifaces warning should be reported, got logs:\n%s", joined)
+	}
+}
+
 func TestStartOnBootValidation(t *testing.T) {
 	if err := StartOnBoot(nil, &fakeStarter{}); err == nil {
 		t.Fatal("nil cfg should fail")
@@ -97,6 +153,44 @@ func TestResolvingStarterResolvesDomainEndpoint(t *testing.T) {
 	endpoint := st.configs[0].Peers[0].Endpoint
 	if endpoint == nil || !endpoint.IP.Equal(net.ParseIP("203.0.113.10")) || endpoint.Zone != "" {
 		t.Fatalf("domain endpoint should be resolved, got %#v", endpoint)
+	}
+}
+
+func TestResolvingStarterReportsResolvedEndpoint(t *testing.T) {
+	peer := testPeerKey(t)
+	st := &fakeStarter{}
+	starter := newResolvingStarter(
+		&fakeResolver{ips: map[string][]net.IP{"peer.example.com": {net.ParseIP("203.0.113.10")}}},
+		st,
+	)
+
+	var logs []string
+	progress := starter.(progressInterfaceStarter)
+	if err := progress.StartInterfaceWithProgress(testDDNSInterface("wg0", peer, "peer.example.com", 51820), func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+
+	joined := strings.Join(logs, "\n")
+	for _, want := range []string{"endpoint 解析开始", "peer.example.com:51820", "resolved_ips=203.0.113.10", "selected=203.0.113.10:51820"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("resolve progress should contain %q, got logs:\n%s", want, joined)
+		}
+	}
+}
+
+func TestResolvingStarterPreflightsBeforeDNS(t *testing.T) {
+	preflightErr := errors.New("missing dependency")
+	res := &fakeResolver{ips: map[string][]net.IP{"peer.example.com": {net.ParseIP("203.0.113.10")}}}
+	starter := newResolvingStarter(res, &fakePreflightStarter{err: preflightErr})
+
+	err := starter.StartInterface(testDDNSInterface("wg0", testPeerKey(t), "peer.example.com", 51820))
+	if !errors.Is(err, preflightErr) {
+		t.Fatalf("expected preflight error, got %v", err)
+	}
+	if len(res.queries) != 0 {
+		t.Fatalf("DNS should not run after preflight failure, got %v", res.queries)
 	}
 }
 

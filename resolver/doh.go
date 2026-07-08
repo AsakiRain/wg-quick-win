@@ -95,21 +95,42 @@ func (r *DoHResolver) Resolve(ctx context.Context, host string) ([]net.IP, error
 	current := r.current
 	r.mu.RUnlock()
 
+	var lastErr error
 	// 尝试所有端点
 	for i := 0; i < len(r.endpoints); i++ {
 		endpoint := r.endpoints[(current+i)%len(r.endpoints)]
-		ips, err := r.resolveWithEndpoint(ctx, host, endpoint)
+		ips, err := r.resolveAllWithEndpoint(ctx, host, endpoint)
 		if err == nil {
 			return ips, nil
 		}
+		lastErr = err
 	}
 
+	if lastErr != nil {
+		return nil, fmt.Errorf("所有 DoH 端点都失败: %w", lastErr)
+	}
 	return nil, fmt.Errorf("所有 DoH 端点都失败")
 }
 
-func (r *DoHResolver) resolveWithEndpoint(ctx context.Context, host, endpoint string) ([]net.IP, error) {
+func (r *DoHResolver) resolveAllWithEndpoint(ctx context.Context, host, endpoint string) ([]net.IP, error) {
+	var lastErr error
+	for _, qtype := range []uint16{dnsTypeA, dnsTypeAAAA} {
+		ips, err := r.resolveWithEndpoint(ctx, host, endpoint, qtype)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return ips, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("无 A/AAAA 记录")
+}
+
+func (r *DoHResolver) resolveWithEndpoint(ctx context.Context, host, endpoint string, qtype uint16) ([]net.IP, error) {
 	// 构建 DNS 查询
-	query, err := buildDNSQuery(host)
+	query, err := buildDNSQueryType(host, qtype)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +157,7 @@ func (r *DoHResolver) resolveWithEndpoint(ctx context.Context, host, endpoint st
 
 	if resp.StatusCode != http.StatusOK {
 		// 尝试 GET 方式
-		return r.resolveWithGet(ctx, host, endpoint)
+		return r.resolveWithGet(ctx, host, endpoint, qtype)
 	}
 
 	// 读取响应
@@ -149,9 +170,9 @@ func (r *DoHResolver) resolveWithEndpoint(ctx context.Context, host, endpoint st
 	return parseDNSResponse(body)
 }
 
-func (r *DoHResolver) resolveWithGet(ctx context.Context, host, endpoint string) ([]net.IP, error) {
+func (r *DoHResolver) resolveWithGet(ctx context.Context, host, endpoint string, qtype uint16) ([]net.IP, error) {
 	// 构建 DNS 查询
-	query, err := buildDNSQuery(host)
+	query, err := buildDNSQueryType(host, qtype)
 	if err != nil {
 		return nil, err
 	}

@@ -92,6 +92,9 @@ timeout = 15
 MTU = 1500
 random_port = false
 default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
+official_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
+wg_tool = "C:\\Program Files\\WireGuard\\wg.exe"
+wintun = "C:\\Program Files\\WireGuard\\wintun.dll"
 `
 
 	if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
@@ -145,6 +148,18 @@ default_bin = "C:\\Program Files\\WireGuard\\wireguard.exe"
 	}
 	if cfg.WireGuard.RandomPort {
 		t.Error("WireGuard.RandomPort should be false")
+	}
+	if cfg.WireGuard.DefaultBin != "C:\\Program Files\\WireGuard\\wireguard.exe" {
+		t.Errorf("WireGuard.DefaultBin = %v", cfg.WireGuard.DefaultBin)
+	}
+	if cfg.WireGuard.OfficialBin != "C:\\Program Files\\WireGuard\\wireguard.exe" {
+		t.Errorf("WireGuard.OfficialBin = %v", cfg.WireGuard.OfficialBin)
+	}
+	if cfg.WireGuard.WGTool != "C:\\Program Files\\WireGuard\\wg.exe" {
+		t.Errorf("WireGuard.WGTool = %v", cfg.WireGuard.WGTool)
+	}
+	if cfg.WireGuard.Wintun != "C:\\Program Files\\WireGuard\\wintun.dll" {
+		t.Errorf("WireGuard.Wintun = %v", cfg.WireGuard.Wintun)
 	}
 }
 

@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -23,10 +24,12 @@ type WgBinInstance struct {
 	Cancel        context.CancelFunc
 	ExitChan      chan error
 
-	BinArgs  []string
-	Env      []string
-	LogFile  string
-	LogFlush bool
+	BinArgs       []string
+	Env           []string
+	Wintun        string
+	RequireWintun bool
+	LogFile       string
+	LogFlush      bool
 
 	mu            sync.RWMutex
 	cmd           *exec.Cmd
@@ -61,16 +64,15 @@ func (i *WgBinInstance) Start(ctx context.Context) error {
 		return fmt.Errorf("instance %s already started", i.InterfaceName)
 	}
 
+	resolvedBin, workDir, env, err := i.prepareLaunch()
+	if err != nil {
+		return err
+	}
+
 	childCtx, cancel := context.WithCancel(ctx)
 	args := make([]string, 0, len(i.BinArgs)+1)
 	args = append(args, i.BinArgs...)
 	args = append(args, i.InterfaceName)
-
-	resolvedBin, workDir, env, err := prepareWgBinLaunch(i.BinPath, i.Env)
-	if err != nil {
-		cancel()
-		return err
-	}
 
 	cmd := exec.CommandContext(childCtx, resolvedBin, args...)
 	cmd.Dir = workDir
@@ -117,7 +119,16 @@ func (i *WgBinInstance) Start(ctx context.Context) error {
 	return nil
 }
 
-func prepareWgBinLaunch(binPath string, extraEnv []string) (resolvedBin, workDir string, env []string, err error) {
+func (i *WgBinInstance) CheckLaunch() error {
+	_, _, _, err := i.prepareLaunch()
+	return err
+}
+
+func (i *WgBinInstance) prepareLaunch() (resolvedBin, workDir string, env []string, err error) {
+	return prepareWgBinLaunch(i.BinPath, i.Env, i.Wintun, i.RequireWintun)
+}
+
+func prepareWgBinLaunch(binPath string, extraEnv []string, wintunPath string, requireWintun bool) (resolvedBin, workDir string, env []string, err error) {
 	resolvedBin, err = resolveExecutable(binPath)
 	if err != nil {
 		return "", "", nil, err
@@ -129,14 +140,144 @@ func prepareWgBinLaunch(binPath string, extraEnv []string) (resolvedBin, workDir
 	}
 
 	env = append(os.Environ(), extraEnv...)
-	if isWireGuardMix(resolvedBin) {
-		wintunDir, err := findFileInSearchPath("wintun.dll", []string{workDir})
+	if requireWintun {
+		wintunDir, err := resolveWintunDir(wintunPath, []string{workDir})
 		if err != nil {
-			return "", "", nil, fmt.Errorf("wireguard-mix requires wintun.dll: %w", err)
+			return "", "", nil, fmt.Errorf("userspace WgBin 需要 wintun.dll，%w", err)
+		}
+		if err := ensureWintunInApplicationDir(wintunDir, workDir); err != nil {
+			return "", "", nil, err
 		}
 		env = prependPath(env, wintunDir)
 	}
 	return resolvedBin, workDir, env, nil
+}
+
+func resolveWintunDir(path string, first []string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return findFileInSearchPath("wintun.dll", first)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("找不到: %s", abs)
+	}
+	if info.IsDir() {
+		candidate := filepath.Join(abs, "wintun.dll")
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return abs, nil
+		}
+		return "", fmt.Errorf("找不到: %s", candidate)
+	}
+	if !strings.EqualFold(filepath.Base(abs), "wintun.dll") {
+		return "", fmt.Errorf("配置路径不是 wintun.dll: %s", abs)
+	}
+	return filepath.Dir(abs), nil
+}
+
+func ensureWintunInApplicationDir(wintunDir, appDir string) error {
+	src := filepath.Join(wintunDir, "wintun.dll")
+	dst := filepath.Join(appDir, "wintun.dll")
+	if samePath(src, dst) {
+		return nil
+	}
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("找不到: %s", src)
+	}
+	if srcInfo.IsDir() {
+		return fmt.Errorf("wintun.dll 是目录: %s", src)
+	}
+	if dstInfo, err := os.Stat(dst); err == nil {
+		if dstInfo.IsDir() {
+			return fmt.Errorf("WgBin 目录中的 wintun.dll 是目录: %s", dst)
+		}
+		same, cmpErr := sameFileContent(src, dst)
+		if cmpErr != nil {
+			return cmpErr
+		}
+		if same {
+			return nil
+		}
+	}
+	input, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("打开 wintun.dll 失败: %w", err)
+	}
+	defer input.Close()
+	if err := os.MkdirAll(appDir, 0755); err != nil {
+		return fmt.Errorf("创建 WgBin 目录失败: %w", err)
+	}
+	tmp, err := os.CreateTemp(appDir, ".wintun-*.dll")
+	if err != nil {
+		return fmt.Errorf("准备 wintun.dll 失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := io.Copy(tmp, input); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("复制 wintun.dll 失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("写入 wintun.dll 失败: %w", err)
+	}
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("替换 WgBin 目录中的 wintun.dll 失败: %w", err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return fmt.Errorf("安装 wintun.dll 到 WgBin 目录失败: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+func samePath(a, b string) bool {
+	aa, errA := filepath.Abs(a)
+	bb, errB := filepath.Abs(b)
+	if errA == nil {
+		a = aa
+	}
+	if errB == nil {
+		b = bb
+	}
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+func sameFileContent(a, b string) (bool, error) {
+	ha, err := fileSHA256(a)
+	if err != nil {
+		return false, err
+	}
+	hb, err := fileSHA256(b)
+	if err != nil {
+		return false, err
+	}
+	return ha == hb, nil
+}
+
+func fileSHA256(path string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return zero, fmt.Errorf("读取 %s 失败: %w", path, err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return zero, fmt.Errorf("读取 %s 失败: %w", path, err)
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
 }
 
 func resolveExecutable(path string) (string, error) {
@@ -162,11 +303,6 @@ func resolveExecutable(path string) (string, error) {
 		return "", fmt.Errorf("wgbin %q not found in PATH: %w", path, err)
 	}
 	return found, nil
-}
-
-func isWireGuardMix(path string) bool {
-	name := strings.ToLower(filepath.Base(path))
-	return name == "wireguard-mix.exe" || name == "wireguard-mix"
 }
 
 func findFileInSearchPath(name string, first []string) (string, error) {
@@ -195,7 +331,7 @@ func findFileInSearchPath(name string, first []string) (string, error) {
 			return clean, nil
 		}
 	}
-	return "", fmt.Errorf("%s not found", name)
+	return "", fmt.Errorf("找不到: %s", name)
 }
 
 func prependPath(env []string, dir string) []string {

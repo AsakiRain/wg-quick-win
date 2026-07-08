@@ -242,21 +242,21 @@ func withServiceHint(command string, err error) error {
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "1053") {
-		return fmt.Errorf("%s failed because the Windows service did not report startup in time; check `C:\\opt\\bin\\wg-quick-win\\logs\\service.log` and Windows Event Viewer for the real service-side error: %w", command, err)
+		return fmt.Errorf("%s 失败：Windows 服务没有及时报告启动完成；请查看 `C:\\opt\\bin\\wg-quick-win\\logs\\service.log` 和 Windows 事件查看器中的服务端错误: %w", command, err)
 	}
 	if strings.Contains(msg, "1058") || strings.Contains(msg, "disabled") || strings.Contains(msg, "已被禁用") {
-		return fmt.Errorf("%s failed because the Windows service is disabled; run `wg-quick-win install` again to repair the service start type, then run `wg-quick-win start-service`: %w", command, err)
+		return fmt.Errorf("%s 失败：Windows 服务已被禁用；请重新运行 `wg-quick-win install` 修复服务启动类型，然后运行 `wg-quick-win start-service`: %w", command, err)
 	}
 	if strings.Contains(msg, "1072") || strings.Contains(msg, "marked for deletion") || strings.Contains(msg, "标记为删除") {
-		return fmt.Errorf("%s cannot finish because Windows has marked the service for deletion; close Services/Event Viewer/old terminals using it, wait a moment or reboot, then run `wg-quick-win install` again: %w", command, err)
+		return fmt.Errorf("%s 无法完成：Windows 已将服务标记为删除；请关闭 Services、Event Viewer 或仍占用服务的旧终端，稍等或重启后再运行 `wg-quick-win install`: %w", command, err)
 	}
 	if strings.Contains(msg, "1060") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not exist") || strings.Contains(msg, "服务不存在") {
-		return fmt.Errorf("%s failed because the wg-quick-win service is not installed; run `wg-quick-win install` first: %w", command, err)
+		return fmt.Errorf("%s 失败：wg-quick-win 服务尚未安装；请先运行 `wg-quick-win install`: %w", command, err)
 	}
 	if strings.Contains(msg, "access is denied") || strings.Contains(msg, "denied") || strings.Contains(msg, "拒绝") || strings.Contains(msg, " 5") {
-		return fmt.Errorf("%s requires Administrator privileges; run PowerShell as Administrator or use sudo: %w", command, err)
+		return fmt.Errorf("%s 需要管理员权限；请用管理员 PowerShell 运行，或使用 sudo: %w", command, err)
 	}
-	return fmt.Errorf("%s failed: %w", command, err)
+	return fmt.Errorf("%s 失败: %w", command, err)
 }
 
 func withIPCHint(err error) error {
@@ -264,12 +264,13 @@ func withIPCHint(err error) error {
 		return nil
 	}
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, `\\.\pipe\wg-quick-win`) ||
+	isConnectError := strings.Contains(msg, "connect failed")
+	if isConnectError && (strings.Contains(msg, `\\.\pipe\wg-quick-win`) ||
 		strings.Contains(msg, "cannot find the file") ||
 		strings.Contains(msg, "system cannot find") ||
 		strings.Contains(msg, "pipe") ||
-		strings.Contains(msg, "找不到") {
-		return fmt.Errorf("cannot connect to wg-quick-win service IPC; install and start the service first, or run `wg-quick-win install` then `wg-quick-win start-service`: %w", err)
+		strings.Contains(msg, "找不到")) {
+		return fmt.Errorf("无法连接 wg-quick-win 服务 IPC；请先安装并启动服务，或运行 `wg-quick-win install` 后再运行 `wg-quick-win start-service`: %w", err)
 	}
 	return err
 }

@@ -254,6 +254,15 @@ type WireGuardConfig struct {
 
 	// DefaultBin 默认 WgBin 路径
 	DefaultBin string `toml:"default_bin"`
+
+	// OfficialBin 官方 WireGuard for Windows wireguard.exe 路径
+	OfficialBin string `toml:"official_bin"`
+
+	// WGTool wg.exe 路径
+	WGTool string `toml:"wg_tool"`
+
+	// Wintun wintun.dll 文件或目录路径
+	Wintun string `toml:"wintun"`
 }
 
 // DefaultGlobalConfig 返回默认全局配置

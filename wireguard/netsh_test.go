@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -41,9 +42,14 @@ func TestSetIPAddress(t *testing.T) {
 		}
 	})
 
-	want := []string{"netsh", "interface", "ip", "set", "address", "name=wg0", "static", "10.0.0.2", "255.255.255.0"}
-	if len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0], want) {
+	if len(f.calls) != 1 || f.calls[0][0] != "powershell.exe" {
 		t.Fatalf("unexpected call: %#v", f.calls)
+	}
+	script := f.calls[0][5]
+	for _, want := range []string{"$iface='wg0'", "$ip='10.0.0.2'", "$prefix=24", "New-NetIPAddress"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("address script missing %q: %s", want, script)
+		}
 	}
 }
 
@@ -55,7 +61,7 @@ func TestSetMTU(t *testing.T) {
 		}
 	})
 
-	want := []string{"netsh", "interface", "ipv4", "set", "subinterface", "wg0", "mtu=1420", "store=active"}
+	want := []string{"netsh", "interface", "ipv4", "set", "subinterface", `"wg0"`, "mtu=1420", "store=active"}
 	if len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0], want) {
 		t.Fatalf("unexpected call: %#v", f.calls)
 	}
@@ -89,9 +95,27 @@ func TestSetDNS(t *testing.T) {
 	if len(f.calls) != 2 {
 		t.Fatalf("expected 2 calls, got %d", len(f.calls))
 	}
-	firstWant := []string{"netsh", "interface", "ipv4", "set", "dnsservers", "name=wg0", "static", "1.1.1.1", "primary", "validate=no"}
+	firstWant := []string{"netsh", "interface", "ipv4", "set", "dnsservers", `name="wg0"`, "static", "1.1.1.1", "primary", "validate=no"}
 	if !reflect.DeepEqual(f.calls[0], firstWant) {
 		t.Fatalf("unexpected first call: %#v", f.calls[0])
+	}
+}
+
+func TestNetshQuotesInterfaceNames(t *testing.T) {
+	f := &fakeRunner{}
+	withRunner(f, func() {
+		if err := SetIPAddress("wg-icu", "100.64.9.38", "255.255.255.255"); err != nil {
+			t.Fatalf("SetIPAddress failed: %v", err)
+		}
+		if err := AddRoute("100.64.0.0/10", "wg-icu", 0); err != nil {
+			t.Fatalf("AddRoute failed: %v", err)
+		}
+	})
+	if got := f.calls[0][5]; !strings.Contains(got, "$iface='wg-icu'") {
+		t.Fatalf("address script should contain quoted interface name, got %q", got)
+	}
+	if got := f.calls[1][6]; got != `interface="wg-icu"` {
+		t.Fatalf("route interface name should be quoted, got %q", got)
 	}
 }
 

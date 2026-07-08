@@ -40,21 +40,26 @@ func (f *daemonRunner) Stop(ctx context.Context) error {
 type fakeBoot struct {
 	err   error
 	calls int
+	done  chan struct{}
 }
 
 func (f *fakeBoot) Run() error {
 	f.calls++
+	if f.done != nil {
+		close(f.done)
+	}
 	return f.err
 }
 
 func TestDaemonRunShutdown(t *testing.T) {
 	r := &daemonRunner{}
-	b := &fakeBoot{}
+	b := &fakeBoot{done: make(chan struct{})}
 	d := NewDaemon(r, b)
 
 	if err := d.Run(context.Background()); err != nil {
 		t.Fatalf("run failed: %v", err)
 	}
+	waitBoot(t, b.done)
 	if b.calls != 1 || r.started != 1 {
 		t.Fatal("boot and service start should be called once")
 	}
@@ -80,10 +85,50 @@ func TestDaemonRunErrors(t *testing.T) {
 	}
 
 	r = &daemonRunner{}
-	b := &fakeBoot{err: errors.New("boot")}
+	b := &fakeBoot{err: errors.New("boot"), done: make(chan struct{})}
 	d = NewDaemon(r, b)
-	if err := d.Run(context.Background()); err == nil {
-		t.Fatal("boot error should be returned")
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("boot error should not prevent service start: %v", err)
+	}
+	waitBoot(t, b.done)
+	if r.started != 1 || b.calls != 1 {
+		t.Fatal("service should start and boot should run in background")
+	}
+}
+
+func TestDaemonStartsServiceBeforeBootCompletes(t *testing.T) {
+	r := &daemonRunner{}
+	bootStarted := make(chan struct{})
+	releaseBoot := make(chan struct{})
+	b := BootStarterFunc(func() error {
+		close(bootStarted)
+		<-releaseBoot
+		return nil
+	})
+	d := NewDaemon(r, b)
+
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	waitBoot(t, bootStarted)
+	if r.started != 1 {
+		t.Fatal("service should be started before boot completes")
+	}
+	close(releaseBoot)
+}
+
+type BootStarterFunc func() error
+
+func (f BootStarterFunc) Run() error {
+	return f()
+}
+
+func waitBoot(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("boot starter did not run")
 	}
 }
 

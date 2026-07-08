@@ -32,21 +32,33 @@ func NewDaemon(service Runner, bootStarter BootStarter) *Daemon {
 	return &Daemon{service: service, bootStarter: bootStarter}
 }
 
-// Run 启动主流程：先执行开机启动，再启动服务。
+// Start lets Daemon be hosted directly by platform service wrappers.
+func (d *Daemon) Start(ctx context.Context) error {
+	return d.Run(ctx)
+}
+
+// Stop lets Daemon be hosted directly by platform service wrappers.
+func (d *Daemon) Stop(ctx context.Context) error {
+	return d.Shutdown(ctx)
+}
+
+// Run starts the service first so IPC is available immediately, then runs
+// start_on_boot in the background. Boot failures are logged by the boot starter
+// and must not make the Windows service look unavailable.
 func (d *Daemon) Run(ctx context.Context) error {
 	if d == nil {
 		return fmt.Errorf("daemon is nil")
-	}
-	if d.bootStarter != nil {
-		if err := d.bootStarter.Run(); err != nil {
-			return fmt.Errorf("boot starter failed: %w", err)
-		}
 	}
 	if d.service == nil {
 		return fmt.Errorf("service is nil")
 	}
 	if err := d.service.Start(ctx); err != nil {
 		return fmt.Errorf("service start failed: %w", err)
+	}
+	if d.bootStarter != nil {
+		go func() {
+			_ = d.bootStarter.Run()
+		}()
 	}
 	return nil
 }
@@ -66,12 +78,17 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 }
 
 type autoStarter struct {
-	cfg     *wgconfig.GlobalConfig
-	starter InterfaceStarter
+	cfg      *wgconfig.GlobalConfig
+	starter  InterfaceStarter
+	reporter AutoStartReporter
 }
 
 func (a *autoStarter) Run() error {
-	return StartOnBoot(a.cfg, a.starter)
+	err := StartOnBootWithReporter(a.cfg, a.starter, a.reporter)
+	if err != nil {
+		reportAutoStart(a.reporter, "开机启动流程失败 error=%v", err)
+	}
+	return err
 }
 
 // BuildDaemon 基于 Runtime 构建守护进程。
@@ -85,8 +102,18 @@ func BuildDaemon(rt *Runtime) (*Daemon, error) {
 		return nil, err
 	}
 	svc := NewService(component)
-	bs := &autoStarter{cfg: rt.Config, starter: newResolvingStarter(rt.Resolver, rt.WgManager)}
+	bs := &autoStarter{cfg: rt.Config, starter: newResolvingStarter(rt.Resolver, rt.WgManager), reporter: runtimeAutoStartReporter(rt)}
 	return NewDaemon(svc, bs), nil
+}
+
+func runtimeAutoStartReporter(rt *Runtime) AutoStartReporter {
+	if rt == nil || rt.Logger == nil {
+		return nil
+	}
+	return func(format string, args ...any) {
+		rt.Logger.Infof(format, args...)
+		syncLogger(rt.Logger, rt.LogFlush)
+	}
 }
 
 type ddnsServiceComponent struct {

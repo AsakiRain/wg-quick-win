@@ -130,6 +130,45 @@ func TestDoHResolverUsesSOCKS5Proxy(t *testing.T) {
 	}
 }
 
+func TestDoHResolverResolvesAAAAWhenAIsMissing(t *testing.T) {
+	ipv6 := net.ParseIP("2001:db8::1234")
+	var queries []uint16
+	dohServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read DoH query: %v", err)
+			return
+		}
+		qtype := testDNSQueryType(query)
+		queries = append(queries, qtype)
+		w.Header().Set("Content-Type", "application/dns-message")
+		if qtype == dnsTypeAAAA {
+			_, _ = w.Write(testDNSResponse(query, ipv6))
+			return
+		}
+		_, _ = w.Write(testDNSNoAnswerResponse(query))
+	}))
+	defer dohServer.Close()
+
+	res := NewDoHResolverWithProxy(DoHConfig{
+		Enabled:   true,
+		Endpoints: []string{dohServer.URL},
+		Timeout:   2 * time.Second,
+		Insecure:  true,
+	}, proxyConfig{})
+
+	ips, err := res.Resolve(context.Background(), "v6.example.com")
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(ipv6) {
+		t.Fatalf("unexpected IPs: %v", ips)
+	}
+	if len(queries) != 2 || queries[0] != dnsTypeA || queries[1] != dnsTypeAAAA {
+		t.Fatalf("expected A then AAAA queries, got %v", queries)
+	}
+}
+
 func TestDoTResolverUsesSOCKS5Proxy(t *testing.T) {
 	var connectCount int32
 	proxyAddr, stopProxy := startSOCKS5Proxy(t, &connectCount)
@@ -381,16 +420,42 @@ func startTLSDNSTestServer(t *testing.T, answer net.IP) (string, func()) {
 
 func testDNSResponse(query []byte, answer net.IP) []byte {
 	question := query[12:]
-	resp := make([]byte, 0, 12+len(question)+16)
+	qtype := testDNSQueryType(query)
+	answerBytes := answer.To4()
+	if qtype == dnsTypeAAAA {
+		answerBytes = answer.To16()
+	}
+	resp := make([]byte, 0, 12+len(question)+28)
 	resp = append(resp, query[0], query[1], 0x81, 0x80)
 	resp = append(resp, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
 	resp = append(resp, question...)
 	resp = append(resp, 0xc0, 0x0c)
-	resp = append(resp, 0x00, 0x01, 0x00, 0x01)
+	resp = append(resp, byte(qtype>>8), byte(qtype), 0x00, 0x01)
 	resp = append(resp, 0x00, 0x00, 0x00, 0x3c)
-	resp = append(resp, 0x00, 0x04)
-	resp = append(resp, answer.To4()...)
+	resp = append(resp, byte(len(answerBytes)>>8), byte(len(answerBytes)))
+	resp = append(resp, answerBytes...)
 	return resp
+}
+
+func testDNSNoAnswerResponse(query []byte) []byte {
+	question := query[12:]
+	resp := make([]byte, 0, 12+len(question))
+	resp = append(resp, query[0], query[1], 0x81, 0x80)
+	resp = append(resp, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+	resp = append(resp, question...)
+	return resp
+}
+
+func testDNSQueryType(query []byte) uint16 {
+	offset := 12
+	for offset < len(query) && query[offset] != 0 {
+		offset += int(query[offset]) + 1
+	}
+	if offset+3 >= len(query) {
+		return 0
+	}
+	offset++
+	return binary.BigEndian.Uint16(query[offset : offset+2])
 }
 
 func generateTestCert() (tls.Certificate, error) {

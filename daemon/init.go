@@ -123,11 +123,17 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 		return nil, fmt.Errorf("init resolver failed: %w", err)
 	}
 
-	mgr := wireguard.NewWgBinManager(cfg.WireGuard.DefaultBin, cfg.StartOnBoot.ConfigDir)
+	if cfg.WireGuard.DefaultBin != "" {
+		lg.Warnf("[wireguard].default_bin 已废弃并会被忽略；官方 NT 后端请使用 official_bin，userspace 后端请在接口配置里写 WgBin")
+	}
+
+	mgr := wireguard.NewWgBinManager(cfg.WireGuard.OfficialBin, cfg.StartOnBoot.ConfigDir)
+	mgr.SetWGTool(cfg.WireGuard.WGTool)
+	mgr.SetWintunPath(cfg.WireGuard.Wintun)
 	mgr.SetLogDir(wgBinLogDir(logCfg.LogFile))
 	mgr.SetLogFlush(cfg.Log.WgBinFlush)
 	mgr.SetDiscoverExisting(true)
-	lg.Infof("runtime initialized config_dir=%s default_wgbin=%s", cfg.StartOnBoot.ConfigDir, cfg.WireGuard.DefaultBin)
+	lg.Infof("runtime initialized config_dir=%s official_bin=%s wg_tool=%s wintun=%s", cfg.StartOnBoot.ConfigDir, cfg.WireGuard.OfficialBin, cfg.WireGuard.WGTool, cfg.WireGuard.Wintun)
 	syncLogger(lg, cfg.Log.Flush)
 
 	return &Runtime{

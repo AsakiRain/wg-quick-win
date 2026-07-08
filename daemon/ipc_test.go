@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net"
 	"path/filepath"
 	"strings"
@@ -15,11 +16,13 @@ import (
 )
 
 type fakeInterfaceManager struct {
-	started  []string
-	configs  []*wgconfig.InterfaceConfig
-	stopped  []string
-	statuses map[string]*wireguard.Status
-	updates  []endpointUpdate
+	started      []string
+	configs      []*wgconfig.InterfaceConfig
+	stopped      []string
+	statuses     map[string]*wireguard.Status
+	updates      []endpointUpdate
+	preflightErr error
+	preflighted  []string
 }
 
 func (m *fakeInterfaceManager) StartInterface(cfg *wgconfig.InterfaceConfig) error {
@@ -30,6 +33,11 @@ func (m *fakeInterfaceManager) StartInterface(cfg *wgconfig.InterfaceConfig) err
 	}
 	m.statuses[cfg.Name] = &wireguard.Status{Name: cfg.Name, Running: true, WgBin: cfg.WgBin}
 	return nil
+}
+
+func (m *fakeInterfaceManager) PreflightInterface(cfg *wgconfig.InterfaceConfig) error {
+	m.preflighted = append(m.preflighted, cfg.Name)
+	return m.preflightErr
 }
 
 func (m *fakeInterfaceManager) StopInterface(name string) error {
@@ -121,6 +129,34 @@ func TestIPCHandlerUpResolvesDomainEndpointBeforeStart(t *testing.T) {
 	endpoint := manager.configs[0].Peers[0].Endpoint
 	if endpoint == nil || !endpoint.IP.Equal(net.ParseIP("203.0.113.10")) || endpoint.Zone != "" {
 		t.Fatalf("domain endpoint should be resolved before start, got %#v", endpoint)
+	}
+}
+
+func TestIPCHandlerUpPreflightBeforeResolvingEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteDomainIface(t, filepath.Join(dir, "wg0.conf"), "peer.example.com")
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.ConfigDir = dir
+	res := &fakeResolver{ips: map[string][]net.IP{"peer.example.com": {net.ParseIP("203.0.113.10")}}}
+	manager := &fakeInterfaceManager{statuses: map[string]*wireguard.Status{}, preflightErr: errors.New("缺少 wintun")}
+	handler := &IPCHandler{
+		cfg:      cfg,
+		resolver: res,
+		manager:  manager,
+	}
+
+	if _, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestUp, Interface: "wg0"}); err == nil {
+		t.Fatal("up should fail on preflight")
+	}
+	if len(manager.preflighted) != 1 || manager.preflighted[0] != "wg0" {
+		t.Fatalf("preflight should run once before start, got %#v", manager.preflighted)
+	}
+	if len(res.queries) != 0 {
+		t.Fatalf("endpoint should not resolve after preflight failure, got %#v", res.queries)
+	}
+	if len(manager.started) != 0 {
+		t.Fatalf("interface should not start after preflight failure, got %#v", manager.started)
 	}
 }
 
