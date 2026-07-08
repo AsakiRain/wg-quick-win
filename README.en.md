@@ -16,17 +16,17 @@
 ## Commands
 
 ```powershell
-wg-quick-win help
-wg-quick-win list
-wg-quick-win status
-wg-quick-win status wg0
-wg-quick-win up wg0
-wg-quick-win sync wg0
-wg-quick-win ddns-update
-wg-quick-win ddns-update wg0
-wg-quick-win wg show
-wg-quick-win wg show wg0
-wg-quick-win down wg0
+wg-quick-win.exe help
+wg-quick-win.exe list
+wg-quick-win.exe status
+wg-quick-win.exe status wg0
+wg-quick-win.exe up wg0
+wg-quick-win.exe sync wg0
+wg-quick-win.exe ddns-update
+wg-quick-win.exe ddns-update wg0
+wg-quick-win.exe wg show
+wg-quick-win.exe wg show wg0
+wg-quick-win.exe down wg0
 ```
 
 `up`, `down`, `sync`, `ddns-update`, and `wg` stream service-side progress to the CLI, which helps diagnose WgBin startup, UAPI, `wg.exe setconf`, and network configuration errors.
@@ -89,8 +89,6 @@ wg-quick-win down wg0
    [Interface]
    WgBin = C:\opt\bin\wg-quick-win\wireguard-mix.exe
    ```
-
-   This is WireGuard ini-style config, not a TOML string, so backslashes in paths do not need to be doubled.
 
    Any interface with a custom `WgBin` is started as a userspace backend with Wintun.
 

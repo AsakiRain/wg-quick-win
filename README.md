@@ -16,17 +16,17 @@ English documentation: [README.en.md](README.en.md)
 ## 常用命令
 
 ```powershell
-wg-quick-win help
-wg-quick-win list
-wg-quick-win status
-wg-quick-win status wg0
-wg-quick-win up wg0
-wg-quick-win sync wg0
-wg-quick-win ddns-update
-wg-quick-win ddns-update wg0
-wg-quick-win wg show
-wg-quick-win wg show wg0
-wg-quick-win down wg0
+wg-quick-win.exe help
+wg-quick-win.exe list
+wg-quick-win.exe status
+wg-quick-win.exe status wg0
+wg-quick-win.exe up wg0
+wg-quick-win.exe sync wg0
+wg-quick-win.exe ddns-update
+wg-quick-win.exe ddns-update wg0
+wg-quick-win.exe wg show
+wg-quick-win.exe wg show wg0
+wg-quick-win.exe down wg0
 ```
 
 `up`、`down`、`sync`、`ddns-update` 和 `wg` 会实时打印服务端进度，便于定位 WgBin 启动、UAPI、`wg.exe setconf` 和网络配置错误。
