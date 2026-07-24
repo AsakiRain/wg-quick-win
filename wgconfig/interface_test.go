@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +48,8 @@ Address = 10.0.0.1/24
 Address = 10.0.0.2/24, 192.168.1.1/24
 DNS = 8.8.8.8, 8.8.4.4
 MTU = 1420
+ListenPort = 51830
+FwMark = 0x42
 Table = auto
 WgBin = C:\Program Files\WireGuard\wireguard.exe
 PreUp = echo pre up
@@ -84,6 +87,12 @@ AllowedIPs = 192.168.0.0/16, 10.0.0.0/8
 
 	if cfg.MTU != 1420 {
 		t.Errorf("MTU = %v, want 1420", cfg.MTU)
+	}
+	if cfg.ListenPort == nil || *cfg.ListenPort != 51830 {
+		t.Errorf("ListenPort = %v, want 51830", cfg.ListenPort)
+	}
+	if cfg.FwMark == nil || *cfg.FwMark != 0x42 {
+		t.Errorf("FwMark = %v, want 0x42", cfg.FwMark)
 	}
 
 	if cfg.WgBin != `C:\Program Files\WireGuard\wireguard.exe` {
@@ -175,6 +184,12 @@ AllowedIPs = 0.0.0.0/0
 	if cfg.WgBin != "" {
 		t.Errorf("Default WgBin = %v, want empty", cfg.WgBin)
 	}
+	if cfg.ListenPort != nil {
+		t.Errorf("Default ListenPort = %v, want nil", *cfg.ListenPort)
+	}
+	if cfg.FwMark != nil {
+		t.Errorf("Default FwMark = %v, want nil", *cfg.FwMark)
+	}
 }
 
 // TestParseInterfaceConfigMissingKey 测试缺少私钥的错误
@@ -251,6 +266,85 @@ Table = ` + tt.value
 				if *cfg.Table != tt.wantVal {
 					t.Errorf("Table = %v, want %v", *cfg.Table, tt.wantVal)
 				}
+			}
+		})
+	}
+}
+
+func TestParseInterfaceConfigFwMark(t *testing.T) {
+	privateKey := generateTestKey(t)
+
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{"decimal", "123", 123},
+		{"hex", "0xff", 255},
+		{"off", "off", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configContent := `[Interface]
+PrivateKey = ` + privateKey.String() + `
+FwMark = ` + tt.value
+
+			cfg, err := ParseInterfaceConfigFromBytes([]byte(configContent))
+			if err != nil {
+				t.Fatalf("Failed to parse config: %v", err)
+			}
+			if cfg.FwMark == nil || *cfg.FwMark != tt.want {
+				t.Fatalf("FwMark = %v, want %d", cfg.FwMark, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseInterfaceConfigUnsupportedOptions(t *testing.T) {
+	privateKey := generateTestKey(t)
+	peerKey := generateTestKey(t)
+
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name: "saveconfig",
+			content: `[Interface]
+PrivateKey = ` + privateKey.String() + `
+SaveConfig = true`,
+			want: "unsupported Interface option SaveConfig",
+		},
+		{
+			name: "unknown interface",
+			content: `[Interface]
+PrivateKey = ` + privateKey.String() + `
+MagicOption = true`,
+			want: "unsupported Interface option: MagicOption",
+		},
+		{
+			name: "unknown peer",
+			content: `[Interface]
+PrivateKey = ` + privateKey.String() + `
+
+[Peer]
+PublicKey = ` + peerKey.String() + `
+AllowedIPs = 0.0.0.0/0
+MagicPeerOption = true`,
+			want: "unsupported Peer option: MagicPeerOption",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseInterfaceConfigFromBytes([]byte(tt.content))
+			if err == nil {
+				t.Fatal("expected unsupported option error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want containing %q", err, tt.want)
 			}
 		})
 	}

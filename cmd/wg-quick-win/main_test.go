@@ -70,6 +70,34 @@ func TestRunStatusCallsIPC(t *testing.T) {
 	}
 }
 
+func TestRunVersionCallsIPC(t *testing.T) {
+	restore := overrideCLIForTest()
+	defer restore()
+
+	server, err := ipc.NewServer(nilListener{}, ipc.HandlerFunc(func(ctx context.Context, req *ipc.Request) (any, error) {
+		if req.Type != ipc.RequestVersion {
+			t.Fatalf("unexpected request: %#v", req)
+		}
+		return map[string]string{"version": "test-service"}, nil
+	}))
+	if err != nil {
+		t.Fatalf("new server failed: %v", err)
+	}
+	namedPipeDialer = func(path string) ipc.Dialer {
+		return func(ctx context.Context) (io.ReadWriteCloser, error) {
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				_ = server.HandleConn(ctx, serverConn)
+			}()
+			return clientConn, nil
+		}
+	}
+
+	if err := run([]string{"version"}); err != nil {
+		t.Fatalf("run version failed: %v", err)
+	}
+}
+
 func TestHintsForCommonFailures(t *testing.T) {
 	ipcErr := withIPCHint(errors.New(`connect failed: open \\.\pipe\wg-quick-win: The system cannot find the file specified.`))
 	if ipcErr == nil || !strings.Contains(ipcErr.Error(), "安装并启动服务") {

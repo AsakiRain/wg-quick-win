@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/daemon"
+	"github.com/wg-quick-win/wg-quick-win/internal/buildinfo"
 	"github.com/wg-quick-win/wg-quick-win/ipc"
 )
 
@@ -64,6 +66,8 @@ func run(args []string) error {
 		return withServiceHint("stop-service", stopService())
 	case "service":
 		return runServiceWithOptions(cfg, daemon.RuntimeOptions{AllowInteractiveIPC: allowInteractiveIPC})
+	case "version":
+		return printVersion()
 	case "up":
 		return callInterfaceCommand(ipc.RequestUp, args[1:])
 	case "down":
@@ -81,6 +85,32 @@ func run(args []string) error {
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+type versionOutput struct {
+	CLI          buildinfo.Info  `json:"cli"`
+	Service      *buildinfo.Info `json:"service,omitempty"`
+	ServiceError string          `json:"service_error,omitempty"`
+}
+
+func printVersion() error {
+	out := versionOutput{CLI: buildinfo.Current()}
+
+	resp, err := callDaemonRaw(ipc.RequestVersion, "", nil, nil)
+	if err != nil {
+		out.ServiceError = withIPCHint(err).Error()
+	} else if resp != nil && len(resp.Data) > 0 {
+		var service buildinfo.Info
+		if err := json.Unmarshal(resp.Data, &service); err != nil {
+			out.ServiceError = fmt.Sprintf("decode service version failed: %v", err)
+		} else {
+			out.Service = &service
+		}
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
 }
 
 func extractBoolChoiceFlag(args *[]string, yesFlag, noFlag string) (bool, bool) {
@@ -141,34 +171,40 @@ func callWG(args []string) error {
 }
 
 func callDaemon(reqType ipc.RequestType, iface string, options json.RawMessage) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-
-	client, err := newIPCClient(namedPipeDialer(""))
-	if err != nil {
-		return err
-	}
-	req := ipc.Request{Type: reqType, Interface: iface, Options: options}
-	var onEvent ipc.EventHandler
-	if shouldStreamEvents(reqType) {
-		onEvent = func(event ipc.LogEvent) {
-			if event.Message != "" {
-				fmt.Fprintf(os.Stderr, "[service] %s\n", event.Message)
-			}
-		}
-	}
-	resp, err := client.CallStreaming(ctx, req, onEvent)
+	resp, err := callDaemonRaw(reqType, iface, options, nil)
 	if err != nil {
 		if resp != nil && len(resp.Data) > 0 {
 			printResponseData(resp.Data)
 		}
 		return withIPCHint(err)
 	}
+	if resp == nil {
+		return errors.New("empty response from service")
+	}
 	if len(resp.Data) > 0 {
 		return printResponseData(resp.Data)
 	}
 	fmt.Println("ok")
 	return nil
+}
+
+func callDaemonRaw(reqType ipc.RequestType, iface string, options json.RawMessage, onEvent ipc.EventHandler) (*ipc.Response, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	client, err := newIPCClient(namedPipeDialer(""))
+	if err != nil {
+		return nil, err
+	}
+	req := ipc.Request{Type: reqType, Interface: iface, Options: options}
+	if onEvent == nil && shouldStreamEvents(reqType) {
+		onEvent = func(event ipc.LogEvent) {
+			if event.Message != "" {
+				fmt.Fprintf(os.Stderr, "[service] %s\n", event.Message)
+			}
+		}
+	}
+	return client.CallStreaming(ctx, req, onEvent)
 }
 
 func shouldStreamEvents(reqType ipc.RequestType) bool {
@@ -286,6 +322,7 @@ func printUsage() {
 	fmt.Println("  -h, --help, help             Show this help")
 	fmt.Println()
 	fmt.Println("Commands:")
+	fmt.Println("  version                 Show CLI and running service version")
 	fmt.Println("  install                 Install Windows service")
 	fmt.Println("  uninstall               Uninstall Windows service")
 	fmt.Println("  start-service           Start Windows service")

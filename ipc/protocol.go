@@ -30,6 +30,7 @@ const (
 	RequestServiceUninstall
 	RequestList
 	RequestWG
+	RequestVersion
 	MessageLog RequestType = 1000
 )
 

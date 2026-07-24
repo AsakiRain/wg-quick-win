@@ -17,6 +17,7 @@
 
 ```powershell
 wg-quick-win.exe help
+wg-quick-win.exe version
 wg-quick-win.exe list
 wg-quick-win.exe status
 wg-quick-win.exe status wg0
@@ -132,9 +133,16 @@ wg-quick-win.exe down wg0
 ## Build
 
 ```powershell
-go test ./...
-go build -o .\wg-quick-win.exe .\cmd\wg-quick-win
+.\scripts\build.ps1
 ```
+
+The default output is `bin\wg-quick-win.exe`, with version, commit, and build time injected automatically. Release build example:
+
+```powershell
+.\scripts\build.ps1 -Version 2.0.1 -Package
+```
+
+The package is written to `bin\wg-quick-win-<version>-windows-amd64.zip`.
 
 ## Configuration
 
@@ -170,6 +178,34 @@ Userspace backend example:
 [Interface]
 WgBin = C:\opt\bin\wg-quick-win\wireguard-mix.exe
 ```
+
+Interface configs support common WireGuard / wg-quick fields:
+
+```ini
+[Interface]
+PrivateKey = ...
+ListenPort = 51820
+FwMark = 0
+Address = 10.0.0.2/24
+DNS = 1.1.1.1
+MTU = 1420
+Table = auto
+PreUp = ...
+PostUp = ...
+PreDown = ...
+PostDown = ...
+
+[Peer]
+PublicKey = ...
+PresharedKey = ...
+Endpoint = example.com:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+```
+
+`SaveConfig` is not supported; wg-quick-win does not write interface config files back to disk. Unknown interface config options fail fast instead of being silently ignored.
+
+`FwMark` is mainly a WireGuard field for Linux / BSD policy routing or firewall rules. Windows has no equivalent semantics. wg-quick-win parses and passes it through for config compatibility, but it usually has no practical effect on Windows; omitting `FwMark` means the field is not sent, while `FwMark = 0` or `FwMark = off` explicitly clears the mark.
 
 ### DNS And DDNS
 

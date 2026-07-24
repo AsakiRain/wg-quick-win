@@ -25,6 +25,10 @@ type commandCall struct {
 	args []string
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
 func fakeWintunPath(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -371,6 +375,8 @@ func TestWgBinManagerStartsOfficialWireGuardTunnelService(t *testing.T) {
 		Address:    []net.IPNet{*addr},
 		DNS:        []net.IP{net.ParseIP("1.1.1.1")},
 		MTU:        1400,
+		ListenPort: intPtr(51830),
+		FwMark:     intPtr(0x42),
 		Peers: []wgconfig.PeerConfig{{
 			PublicKey:  peerKey.PublicKey(),
 			Endpoint:   &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 51820},
@@ -400,13 +406,15 @@ func TestWgBinManagerStartsOfficialWireGuardTunnelService(t *testing.T) {
 	if !strings.Contains(tunnelConfig, "[Interface]") || !strings.Contains(tunnelConfig, "PrivateKey = ") {
 		t.Fatalf("official tunnel config should contain only minimal interface config:\n%s", tunnelConfig)
 	}
-	for _, forbidden := range []string{"Address =", "DNS =", "MTU =", "[Peer]", "Endpoint =", "AllowedIPs =", "PersistentKeepalive", "WgBin", "PreUp", "PostUp", "PreDown", "PostDown"} {
+	for _, forbidden := range []string{"Address =", "DNS =", "MTU =", "ListenPort =", "FwMark =", "[Peer]", "Endpoint =", "AllowedIPs =", "PersistentKeepalive", "WgBin", "PreUp", "PostUp", "PreDown", "PostDown"} {
 		if strings.Contains(tunnelConfig, forbidden) {
 			t.Fatalf("official tunnel config should not contain %q:\n%s", forbidden, tunnelConfig)
 		}
 	}
 	for _, want := range []string{
 		"[Interface]",
+		"ListenPort = 51830",
+		"FwMark = 66",
 		"[Peer]",
 		"Endpoint = 203.0.113.10:51820",
 		"AllowedIPs = 0.0.0.0/0",
@@ -552,6 +560,26 @@ func TestFormatWGSetConfDomainEndpoint(t *testing.T) {
 	}
 	if strings.Contains(out, "0.0.0.0") {
 		t.Fatalf("placeholder IP leaked into setconf:\n%s", out)
+	}
+}
+
+func TestInterfaceToWGConfigIncludesInterfaceOptions(t *testing.T) {
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate private key failed: %v", err)
+	}
+	cfg := &wgconfig.InterfaceConfig{
+		PrivateKey: privateKey,
+		ListenPort: intPtr(51830),
+		FwMark:     intPtr(0x42),
+	}
+
+	out := interfaceToWGConfig(cfg)
+	if out.ListenPort == nil || *out.ListenPort != 51830 {
+		t.Fatalf("ListenPort = %v, want 51830", out.ListenPort)
+	}
+	if out.FirewallMark == nil || *out.FirewallMark != 0x42 {
+		t.Fatalf("FirewallMark = %v, want 0x42", out.FirewallMark)
 	}
 }
 

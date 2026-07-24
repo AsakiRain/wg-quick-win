@@ -17,6 +17,7 @@ English documentation: [README.en.md](README.en.md)
 
 ```powershell
 wg-quick-win.exe help
+wg-quick-win.exe version
 wg-quick-win.exe list
 wg-quick-win.exe status
 wg-quick-win.exe status wg0
@@ -133,9 +134,16 @@ wg-quick-win.exe down wg0
 ## 构建
 
 ```powershell
-go test ./...
-go build -o .\wg-quick-win.exe .\cmd\wg-quick-win
+.\scripts\build.ps1
 ```
+
+默认输出到 `bin\wg-quick-win.exe`，并自动注入版本、commit 和构建时间。发布构建示例：
+
+```powershell
+.\scripts\build.ps1 -Version 2.0.1 -Package
+```
+
+打包产物会写到 `bin\wg-quick-win-<version>-windows-amd64.zip`。
 
 ## 配置文件
 
@@ -171,6 +179,34 @@ userspace 后端示例：
 [Interface]
 WgBin = C:\opt\bin\wg-quick-win\wireguard-mix.exe
 ```
+
+接口配置支持常用 WireGuard / wg-quick 字段：
+
+```ini
+[Interface]
+PrivateKey = ...
+ListenPort = 51820
+FwMark = 0
+Address = 10.0.0.2/24
+DNS = 1.1.1.1
+MTU = 1420
+Table = auto
+PreUp = ...
+PostUp = ...
+PreDown = ...
+PostDown = ...
+
+[Peer]
+PublicKey = ...
+PresharedKey = ...
+Endpoint = example.com:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+```
+
+`SaveConfig` 不支持；wg-quick-win 不会回写接口配置文件。接口配置里的未知字段会直接报错，避免配置看起来写了但实际没有生效。
+
+`FwMark` 主要是 Linux / BSD 上配合策略路由或防火墙使用的 WireGuard 字段，Windows 没有等价语义。wg-quick-win 会解析并下发该字段以兼容配置语法，但在 Windows 上通常没有实际效果；不写 `FwMark` 表示不下发该字段，`FwMark = 0` 或 `FwMark = off` 表示显式清除 mark。
 
 ### DNS 和 DDNS
 

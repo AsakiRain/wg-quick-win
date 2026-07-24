@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/wg-quick-win/wg-quick-win/internal/buildinfo"
 	"github.com/wg-quick-win/wg-quick-win/ipc"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
 	"github.com/wg-quick-win/wg-quick-win/wireguard"
@@ -250,6 +251,21 @@ func TestNewIPCHandlerValidation(t *testing.T) {
 	}
 	if _, err := NewIPCHandler(&Runtime{Config: wgconfig.DefaultGlobalConfig()}); err == nil {
 		t.Fatal("missing manager should fail")
+	}
+}
+
+func TestIPCHandlerVersion(t *testing.T) {
+	handler := &IPCHandler{cfg: wgconfig.DefaultGlobalConfig(), manager: &fakeInterfaceManager{}}
+	out, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestVersion})
+	if err != nil {
+		t.Fatalf("version failed: %v", err)
+	}
+	data, ok := out.(buildinfo.Info)
+	if !ok {
+		t.Fatalf("unexpected version response: %#v", out)
+	}
+	if data.Version == "" || data.GoOS == "" || data.GoArch == "" {
+		t.Fatalf("version response missing fields: %#v", data)
 	}
 }
 

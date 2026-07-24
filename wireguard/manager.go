@@ -540,6 +540,19 @@ func formatWGSetConf(cfg *wgconfig.InterfaceConfig) string {
 	b.WriteString("PrivateKey = ")
 	b.WriteString(cfg.PrivateKey.String())
 	b.WriteString("\n\n")
+	if cfg.ListenPort != nil {
+		b.WriteString("ListenPort = ")
+		b.WriteString(fmt.Sprintf("%d", *cfg.ListenPort))
+		b.WriteString("\n")
+	}
+	if cfg.FwMark != nil {
+		b.WriteString("FwMark = ")
+		b.WriteString(fmt.Sprintf("%d", *cfg.FwMark))
+		b.WriteString("\n")
+	}
+	if cfg.ListenPort != nil || cfg.FwMark != nil {
+		b.WriteString("\n")
+	}
 	for _, p := range cfg.Peers {
 		b.WriteString("[Peer]\n")
 		b.WriteString("PublicKey = ")
@@ -1063,6 +1076,12 @@ func interfaceToWGConfig(cfg *wgconfig.InterfaceConfig) *wgtypes.Config {
 	}
 
 	out.PrivateKey = &cfg.PrivateKey
+	if cfg.ListenPort != nil {
+		out.ListenPort = cfg.ListenPort
+	}
+	if cfg.FwMark != nil {
+		out.FirewallMark = cfg.FwMark
+	}
 	for _, p := range cfg.Peers {
 		pc := wgtypes.PeerConfig{
 			PublicKey:         p.PublicKey,

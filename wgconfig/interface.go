@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,12 @@ type InterfaceConfig struct {
 
 	// MTU MTU 值
 	MTU int
+
+	// ListenPort WireGuard 监听端口（nil 表示未配置）
+	ListenPort *int
+
+	// FwMark WireGuard firewall mark（nil 表示未配置）
+	FwMark *int
 
 	// Table 路由表（nil 表示关闭）
 	Table *int
@@ -211,6 +218,26 @@ func parseInterfaceLine(cfg *InterfaceConfig, key, value string) error {
 		}
 		cfg.MTU = mtu
 
+	case "listenport":
+		var port int
+		if _, err := fmt.Sscanf(value, "%d", &port); err != nil {
+			return fmt.Errorf("invalid ListenPort: %s", value)
+		}
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("invalid ListenPort: %s", value)
+		}
+		cfg.ListenPort = &port
+
+	case "fwmark":
+		mark, err := parseFwMark(value)
+		if err != nil {
+			return err
+		}
+		cfg.FwMark = &mark
+
+	case "saveconfig":
+		return fmt.Errorf("unsupported Interface option SaveConfig: wg-quick-win does not write back interface config files")
+
 	case "table":
 		if strings.ToLower(value) == "off" || strings.ToLower(value) == "false" {
 			off := 0
@@ -242,7 +269,7 @@ func parseInterfaceLine(cfg *InterfaceConfig, key, value string) error {
 		cfg.PostDown = append(cfg.PostDown, value)
 
 	default:
-		// 忽略未知字段
+		return fmt.Errorf("unsupported Interface option: %s", key)
 	}
 
 	return nil
@@ -310,10 +337,22 @@ func parsePeerLine(peer *PeerConfig, key, value string) error {
 		peer.Keepalive = time.Duration(interval) * time.Second
 
 	default:
-		// 忽略未知字段
+		return fmt.Errorf("unsupported Peer option: %s", key)
 	}
 
 	return nil
+}
+
+func parseFwMark(value string) (int, error) {
+	value = strings.TrimSpace(value)
+	if strings.EqualFold(value, "off") {
+		return 0, nil
+	}
+	mark, err := strconv.ParseInt(value, 0, 64)
+	if err != nil || mark < 0 || mark > 0xffffffff {
+		return 0, fmt.Errorf("invalid FwMark: %s", value)
+	}
+	return int(mark), nil
 }
 
 // privateKeyToPublicKey 由私钥推导公钥

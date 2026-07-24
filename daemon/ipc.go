@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/AsakiRain/logger-go"
+	"github.com/wg-quick-win/wg-quick-win/internal/buildinfo"
 	"github.com/wg-quick-win/wg-quick-win/ipc"
 	"github.com/wg-quick-win/wg-quick-win/resolver"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
@@ -81,6 +82,8 @@ func (h *IPCHandler) Handle(ctx context.Context, req *ipc.Request) (any, error) 
 		return h.handleList()
 	case ipc.RequestWG:
 		return h.handleWG(ctx, req.Options)
+	case ipc.RequestVersion:
+		return buildinfo.Current(), nil
 	default:
 		return nil, fmt.Errorf("unsupported request type: %d", req.Type)
 	}
@@ -377,6 +380,8 @@ func describeIPCRequest(req *ipc.Request) string {
 			return fmt.Sprintf("wg args=%s", emptyPlaceholder(strings.Join(opts.Args, " ")))
 		}
 		return "wg args=<invalid>"
+	case ipc.RequestVersion:
+		return "version"
 	default:
 		return fmt.Sprintf("unknown type=%d interface=%s options_bytes=%d", req.Type, emptyPlaceholder(req.Interface), len(req.Options))
 	}
