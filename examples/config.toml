@@ -10,8 +10,9 @@ wgbin_flush = false
 [start_on_boot]
 enabled = false
 config_dir = "C:\\opt\\bin\\wg-quick-win\\interfaces"
+interval = 60
 # only_ifaces here controls boot startup only. If enabled=true and this list is
-# empty, every interface in config_dir is started unless skip_ifaces excludes it.
+# empty, every interface in config_dir is kept running unless skip_ifaces excludes it.
 skip_ifaces = []
 only_ifaces = []
 

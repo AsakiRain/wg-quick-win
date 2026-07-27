@@ -37,9 +37,12 @@ type DDNSMonitor struct {
 	updater    EndpointUpdater
 	interfaces map[string]*InterfaceMonitor
 	reporter   DDNSReporter
+	locker     interfaceOperationLocker
 
 	cancel context.CancelFunc
 	done   chan struct{}
+	runCtx context.Context
+	tasks  map[string]*ddnsInterfaceTask
 }
 
 // DDNSReporter receives every background DDNS check result.
@@ -53,6 +56,11 @@ type InterfaceMonitor struct {
 	LastKnownIPs map[wgtypes.Key]net.IP
 }
 
+type ddnsInterfaceTask struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // SetReporter sets an optional callback used by the daemon to log background checks.
 func (m *DDNSMonitor) SetReporter(reporter DDNSReporter) {
 	if m == nil {
@@ -60,6 +68,15 @@ func (m *DDNSMonitor) SetReporter(reporter DDNSReporter) {
 	}
 	m.mu.Lock()
 	m.reporter = reporter
+	m.mu.Unlock()
+}
+
+func (m *DDNSMonitor) SetInterfaceLocker(locker interfaceOperationLocker) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.locker = locker
 	m.mu.Unlock()
 }
 
@@ -99,6 +116,7 @@ func NewDDNSMonitor(cfg *wgconfig.DDNSConfig, res resolver.Resolver, updater End
 		resolver:   res,
 		updater:    updater,
 		interfaces: make(map[string]*InterfaceMonitor),
+		tasks:      make(map[string]*ddnsInterfaceTask),
 		done:       make(chan struct{}),
 	}, nil
 }
@@ -131,6 +149,7 @@ func (m *DDNSMonitor) AddInterface(cfg *wgconfig.InterfaceConfig) error {
 		Endpoints:    endpoints,
 		LastKnownIPs: make(map[wgtypes.Key]net.IP),
 	}
+	m.startInterfaceTaskLocked(cfg.Name)
 	return nil
 }
 
@@ -141,7 +160,10 @@ func (m *DDNSMonitor) RemoveInterface(name string) {
 	}
 	m.mu.Lock()
 	delete(m.interfaces, name)
+	task := m.tasks[name]
+	delete(m.tasks, name)
 	m.mu.Unlock()
+	stopDDNSTask(task)
 }
 
 // SetInterfaces replaces the monitored interface set using DDNS filtering rules.
@@ -172,7 +194,6 @@ func (m *DDNSMonitor) SetInterfaces(configs map[string]*wgconfig.InterfaceConfig
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for name, im := range next {
 		if existing, ok := m.interfaces[name]; ok {
 			for peer, ip := range existing.LastKnownIPs {
@@ -182,7 +203,21 @@ func (m *DDNSMonitor) SetInterfaces(configs map[string]*wgconfig.InterfaceConfig
 			}
 		}
 	}
+	var stopped []*ddnsInterfaceTask
+	for name, task := range m.tasks {
+		if _, ok := next[name]; !ok {
+			stopped = append(stopped, task)
+			delete(m.tasks, name)
+		}
+	}
 	m.interfaces = next
+	for name := range next {
+		m.startInterfaceTaskLocked(name)
+	}
+	m.mu.Unlock()
+	for _, task := range stopped {
+		stopDDNSTask(task)
+	}
 	return nil
 }
 
@@ -263,23 +298,39 @@ func (m *DDNSMonitor) Stop(ctx context.Context) error {
 
 // Run 阻塞运行 DDNS 检查循环，直到 ctx 取消。
 func (m *DDNSMonitor) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	interval := m.config.Interval
 	if interval <= 0 {
 		interval = defaultDDNSInterval
 	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			results, err := m.CheckOnceWithResults(ctx)
-			m.report(results, err)
-		}
+	m.mu.Lock()
+	if m.runCtx != nil {
+		m.mu.Unlock()
+		return errors.New("ddns monitor already running")
 	}
+	m.runCtx = ctx
+	for name := range m.interfaces {
+		m.startInterfaceTaskLocked(name)
+	}
+	m.mu.Unlock()
+
+	<-ctx.Done()
+
+	m.mu.Lock()
+	tasks := make([]*ddnsInterfaceTask, 0, len(m.tasks))
+	for name, task := range m.tasks {
+		tasks = append(tasks, task)
+		delete(m.tasks, name)
+	}
+	m.runCtx = nil
+	m.mu.Unlock()
+	for _, task := range tasks {
+		stopDDNSTask(task)
+	}
+	return ctx.Err()
 }
 
 func (m *DDNSMonitor) report(results []DDNSCheckResult, err error) {
@@ -315,6 +366,22 @@ func (m *DDNSMonitor) snapshot() []*InterfaceMonitor {
 }
 
 func (m *DDNSMonitor) checkInterface(ctx context.Context, im *InterfaceMonitor) ([]DDNSCheckResult, error) {
+	m.mu.RLock()
+	locker := m.locker
+	m.mu.RUnlock()
+	if locker == nil {
+		return m.checkInterfaceUnlocked(ctx, im)
+	}
+	var results []DDNSCheckResult
+	err := locker.WithInterfaceLock(im.Name, func() error {
+		var innerErr error
+		results, innerErr = m.checkInterfaceUnlocked(ctx, im)
+		return innerErr
+	})
+	return results, err
+}
+
+func (m *DDNSMonitor) checkInterfaceUnlocked(ctx context.Context, im *InterfaceMonitor) ([]DDNSCheckResult, error) {
 	var errs []error
 	var results []DDNSCheckResult
 	running := true
@@ -384,6 +451,76 @@ func (m *DDNSMonitor) checkInterface(ctx context.Context, im *InterfaceMonitor) 
 		m.setLastKnownIP(im.Name, peer, ip)
 	}
 	return results, errors.Join(errs...)
+}
+
+func (m *DDNSMonitor) startInterfaceTaskLocked(name string) {
+	if m.runCtx == nil {
+		return
+	}
+	if _, ok := m.tasks[name]; ok {
+		return
+	}
+	taskCtx, cancel := context.WithCancel(m.runCtx)
+	task := &ddnsInterfaceTask{cancel: cancel, done: make(chan struct{})}
+	m.tasks[name] = task
+	interval := m.config.Interval
+	if interval <= 0 {
+		interval = defaultDDNSInterval
+	}
+	go m.runInterfaceDDNSTask(taskCtx, name, interval, task.done)
+}
+
+func (m *DDNSMonitor) runInterfaceDDNSTask(ctx context.Context, name string, interval time.Duration, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			im := m.snapshotInterface(name)
+			if im == nil {
+				return
+			}
+			results, err := m.checkInterface(ctx, im)
+			m.report(results, err)
+		}
+	}
+}
+
+func (m *DDNSMonitor) snapshotInterface(name string) *InterfaceMonitor {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	im := m.interfaces[name]
+	if im == nil {
+		return nil
+	}
+	cp := &InterfaceMonitor{
+		Name:         im.Name,
+		Config:       im.Config,
+		Endpoints:    make(map[wgtypes.Key]DomainEndpoint, len(im.Endpoints)),
+		LastKnownIPs: make(map[wgtypes.Key]net.IP, len(im.LastKnownIPs)),
+	}
+	for key, ep := range im.Endpoints {
+		cp.Endpoints[key] = ep
+	}
+	for key, ip := range im.LastKnownIPs {
+		cp.LastKnownIPs[key] = append(net.IP(nil), ip...)
+	}
+	return cp
+}
+
+func stopDDNSTask(task *ddnsInterfaceTask) {
+	if task == nil {
+		return
+	}
+	if task.cancel != nil {
+		task.cancel()
+	}
+	if task.done != nil {
+		<-task.done
+	}
 }
 
 func (m *DDNSMonitor) setLastKnownIP(iface string, peer wgtypes.Key, ip net.IP) {

@@ -255,7 +255,9 @@ C:\opt\bin\wg-quick-win\logs\<接口名>.log
 ### 其他
 
 - **`only_ifaces` 优先级高于 `skip_ifaces`。**
-- `[start_on_boot].only_ifaces` 只控制开机启动；`[ddns].only_ifaces` 只控制 DDNS 监控。两者互不影响。
+- `[start_on_boot].enabled = true` 后，服务会按 `[start_on_boot].interval` 秒定期检查目标接口；接口没运行或被外部关闭时会重新尝试启动，已运行接口会跳过。
+- `[start_on_boot].only_ifaces` 只控制自动启动/保活；`[ddns].only_ifaces` 只控制 DDNS 监控。两者互不影响。
+- DDNS 监控按接口分别定时执行；同一个接口的 `up`、`sync`、`down`、自动保活和 DDNS 更新会串行执行，避免同时改运行中配置。
 - `[service].stop_interfaces_on_exit = true` 时服务停止会关闭接口；设为 `false` 可保留接口运行。这个值由服务进程启动时读取的配置决定，改完配置后需要重启服务才会影响下一次停止/卸载。
 
 ## 排障

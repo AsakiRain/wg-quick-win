@@ -62,6 +62,9 @@ type AutoStartConfig struct {
 	// Enabled 启用开机自动启动
 	Enabled bool `toml:"enabled"`
 
+	// Interval 健康检查间隔（秒）
+	Interval int `toml:"interval"`
+
 	// SkipIfaces 跳过自动启动的接口
 	SkipIfaces []string `toml:"skip_ifaces"`
 
@@ -278,6 +281,7 @@ func DefaultGlobalConfig() *GlobalConfig {
 		},
 		StartOnBoot: AutoStartConfig{
 			Enabled:   false,
+			Interval:  60,
 			ConfigDir: getDefaultConfigDir(),
 		},
 		DDNS: DDNSConfig{

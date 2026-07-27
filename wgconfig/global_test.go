@@ -24,6 +24,9 @@ func TestDefaultGlobalConfig(t *testing.T) {
 	if cfg.Log.WgBinFlush {
 		t.Error("Log.WgBinFlush should be false by default")
 	}
+	if cfg.StartOnBoot.Interval != 60 {
+		t.Errorf("StartOnBoot.Interval = %v, want 60", cfg.StartOnBoot.Interval)
+	}
 
 	if !cfg.DDNS.Enabled {
 		t.Error("DDNS.Enabled should be true by default")
@@ -69,6 +72,7 @@ stop_interfaces_on_exit = false
 
 [start_on_boot]
 enabled = true
+interval = 30
 skip_ifaces = ["wg-test"]
 only_ifaces = ["wg-home", "wg-work"]
 config_dir = "C:\\ProgramData\\wg-quick-win\\interfaces"
@@ -126,6 +130,9 @@ wintun = "C:\\Program Files\\WireGuard\\wintun.dll"
 	// 验证开机启动配置
 	if !cfg.StartOnBoot.Enabled {
 		t.Error("StartOnBoot.Enabled should be true")
+	}
+	if cfg.StartOnBoot.Interval != 30 {
+		t.Errorf("StartOnBoot.Interval = %v, want 30", cfg.StartOnBoot.Interval)
 	}
 	if len(cfg.StartOnBoot.SkipIfaces) != 1 || cfg.StartOnBoot.SkipIfaces[0] != "wg-test" {
 		t.Errorf("StartOnBoot.SkipIfaces = %v, want [wg-test]", cfg.StartOnBoot.SkipIfaces)

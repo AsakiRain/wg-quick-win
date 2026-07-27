@@ -9,7 +9,10 @@ import (
 
 	"github.com/wg-quick-win/wg-quick-win/resolver"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"github.com/wg-quick-win/wg-quick-win/wireguard"
 )
+
+const defaultAutoStartMonitorInterval = 60 * time.Second
 
 // InterfaceStarter 抽象接口启动器，便于测试。
 type InterfaceStarter interface {
@@ -22,6 +25,10 @@ type progressInterfaceStarter interface {
 
 type preflightInterfaceStarter interface {
 	PreflightInterface(cfg *wgconfig.InterfaceConfig) error
+}
+
+type interfaceStatusChecker interface {
+	GetStatus(name string) (*wireguard.Status, error)
 }
 
 type AutoStartReporter func(format string, args ...any)
@@ -67,6 +74,14 @@ func (s *resolvingStarter) StartInterfaceWithProgress(cfg *wgconfig.InterfaceCon
 	return s.starter.StartInterface(resolved)
 }
 
+func (s *resolvingStarter) GetStatus(name string) (*wireguard.Status, error) {
+	checker, ok := s.starter.(interfaceStatusChecker)
+	if !ok {
+		return nil, fmt.Errorf("interface status checker is unavailable")
+	}
+	return checker.GetStatus(name)
+}
+
 // StartOnBoot 扫描配置目录并按规则启动接口。
 func StartOnBoot(cfg *wgconfig.GlobalConfig, starter InterfaceStarter) error {
 	return StartOnBootWithReporter(cfg, starter, nil)
@@ -88,29 +103,130 @@ func StartOnBootWithReporter(cfg *wgconfig.GlobalConfig, starter InterfaceStarte
 	if len(cfg.StartOnBoot.OnlyIfaces) == 0 {
 		reportAutoStart(reporter, "开机启动警告：only_ifaces 为空，将启动配置目录下所有未被 skip_ifaces 排除的接口")
 	}
+	return reconcileStartOnBoot(cfg, starter, reporter, autoStartReconcileOptions{
+		logScan:       true,
+		logSkip:       true,
+		failureSuffix: "",
+	})
+}
+
+func StartOnBootMonitor(ctx context.Context, cfg *wgconfig.GlobalConfig, starter InterfaceStarter, reporter AutoStartReporter) error {
+	return startOnBootMonitorWithInterval(ctx, cfg, starter, reporter, startOnBootInterval(cfg))
+}
+
+func startOnBootMonitorWithInterval(ctx context.Context, cfg *wgconfig.GlobalConfig, starter InterfaceStarter, reporter AutoStartReporter, interval time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return fmt.Errorf("global config is nil")
+	}
+	if starter == nil {
+		return fmt.Errorf("starter is nil")
+	}
+	if !cfg.StartOnBoot.Enabled {
+		reportAutoStart(reporter, "开机启动监控未启用")
+		return nil
+	}
+	if interval <= 0 {
+		interval = defaultAutoStartMonitorInterval
+	}
+
+	reportAutoStart(reporter, "开机启动监控开始 config_dir=%s interval=%s only_ifaces=%q skip_ifaces=%q", cfg.StartOnBoot.ConfigDir, interval, cfg.StartOnBoot.OnlyIfaces, cfg.StartOnBoot.SkipIfaces)
+	if len(cfg.StartOnBoot.OnlyIfaces) == 0 {
+		reportAutoStart(reporter, "开机启动警告：only_ifaces 为空，将监控配置目录下所有未被 skip_ifaces 排除的接口")
+	}
+
+	if err := reconcileStartOnBoot(cfg, starter, reporter, autoStartReconcileOptions{
+		logScan:       true,
+		logSkip:       false,
+		failureSuffix: "，下次检查将继续重试",
+	}); err != nil {
+		reportAutoStart(reporter, "开机启动检查失败 error=%v", err)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			reportAutoStart(reporter, "开机启动监控停止")
+			return nil
+		case <-ticker.C:
+			if err := reconcileStartOnBoot(cfg, starter, reporter, autoStartReconcileOptions{
+				logScan:       false,
+				logSkip:       false,
+				failureSuffix: "，下次检查将继续重试",
+			}); err != nil {
+				reportAutoStart(reporter, "开机启动检查失败 error=%v", err)
+			}
+		}
+	}
+}
+
+type autoStartReconcileOptions struct {
+	logScan       bool
+	logSkip       bool
+	failureSuffix string
+}
+
+func reconcileStartOnBoot(cfg *wgconfig.GlobalConfig, starter InterfaceStarter, reporter AutoStartReporter, opts autoStartReconcileOptions) error {
 	ifaces, err := wgconfig.ScanInterfaceConfigs(cfg.StartOnBoot.ConfigDir)
 	if err != nil {
 		return err
 	}
-	reportAutoStart(reporter, "开机启动扫描完成 interfaces=%d", len(ifaces))
+	if opts.logScan {
+		reportAutoStart(reporter, "开机启动扫描完成 interfaces=%d", len(ifaces))
+	}
 
 	for name, icfg := range ifaces {
 		if !cfg.StartOnBoot.ShouldStartOnBoot(name) {
-			reportAutoStart(reporter, "开机启动跳过 interface=%s", name)
+			if opts.logSkip {
+				reportAutoStart(reporter, "开机启动跳过 interface=%s", name)
+			}
 			continue
 		}
 		icfg.Name = name
 
+		running, statusErr := interfaceAlreadyRunning(starter, name)
+		if statusErr != nil {
+			reportAutoStart(reporter, "开机启动检查：接口状态不可用，将尝试启动 interface=%s error=%v", name, statusErr)
+		} else if running {
+			if opts.logSkip {
+				reportAutoStart(reporter, "开机启动跳过，接口已运行 interface=%s", name)
+			}
+			continue
+		}
+
 		reportAutoStart(reporter, "开机启动接口 interface=%s", name)
 		if err := startWithRetry(starter, icfg, 3, 200*time.Millisecond, reporter); err != nil {
 			// 单接口失败不影响其他接口
-			reportAutoStart(reporter, "开机启动接口失败 interface=%s error=%v", name, err)
+			reportAutoStart(reporter, "开机启动接口失败 interface=%s error=%v%s", name, err, opts.failureSuffix)
 			continue
 		}
 		reportAutoStart(reporter, "开机启动接口成功 interface=%s", name)
 	}
 
 	return nil
+}
+
+func interfaceAlreadyRunning(starter InterfaceStarter, name string) (bool, error) {
+	checker, ok := starter.(interfaceStatusChecker)
+	if !ok {
+		return false, nil
+	}
+	status, err := checker.GetStatus(name)
+	if err != nil {
+		return false, err
+	}
+	return status != nil && status.Running, nil
+}
+
+func startOnBootInterval(cfg *wgconfig.GlobalConfig) time.Duration {
+	if cfg == nil || cfg.StartOnBoot.Interval <= 0 {
+		return defaultAutoStartMonitorInterval
+	}
+	return time.Duration(cfg.StartOnBoot.Interval) * time.Second
 }
 
 func startWithRetry(starter InterfaceStarter, cfg *wgconfig.InterfaceConfig, maxRetry int, interval time.Duration, reporter AutoStartReporter) error {

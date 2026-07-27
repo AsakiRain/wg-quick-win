@@ -254,7 +254,9 @@ C:\opt\bin\wg-quick-win\logs\<interface>.log
 ### Notes
 
 - **`only_ifaces` takes priority over `skip_ifaces`.**
-- `[start_on_boot].only_ifaces` only controls boot startup; `[ddns].only_ifaces` only controls DDNS monitoring. They do not affect each other.
+- When `[start_on_boot].enabled = true`, the service checks target interfaces every `[start_on_boot].interval` seconds. If an interface is not running or was stopped externally, the service tries to start it again; already running interfaces are skipped.
+- `[start_on_boot].only_ifaces` only controls automatic startup/keepalive; `[ddns].only_ifaces` only controls DDNS monitoring. They do not affect each other.
+- DDNS monitoring runs on a separate timer per interface. For the same interface, `up`, `sync`, `down`, automatic keepalive, and DDNS updates are serialized so they do not modify runtime config at the same time.
 - `[service].stop_interfaces_on_exit = true` stops interfaces when the service stops; set it to `false` to leave interfaces running. This value is read when the service process starts, so changing the config requires restarting the service before it affects the next stop/uninstall.
 
 ## Troubleshooting

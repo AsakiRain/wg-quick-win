@@ -39,6 +39,7 @@ type IPCHandler struct {
 	cfg      *wgconfig.GlobalConfig
 	resolver resolver.Resolver
 	manager  interfaceManager
+	locks    interfaceOperationLocker
 	logger   *logger.Logger
 	logFlush bool
 }
@@ -54,7 +55,7 @@ func NewIPCHandler(rt *Runtime) (*IPCHandler, error) {
 	if rt.WgManager == nil {
 		return nil, errors.New("wireguard manager is nil")
 	}
-	return &IPCHandler{cfg: rt.Config, resolver: rt.Resolver, manager: rt.WgManager, logger: rt.Logger, logFlush: rt.LogFlush}, nil
+	return &IPCHandler{cfg: rt.Config, resolver: rt.Resolver, manager: rt.WgManager, locks: rt.InterfaceLocks, logger: rt.Logger, logFlush: rt.LogFlush}, nil
 }
 
 // Handle dispatches one IPC request.
@@ -141,6 +142,12 @@ func (h *IPCHandler) handleWG(ctx context.Context, raw json.RawMessage) (any, er
 }
 
 func (h *IPCHandler) handleUp(ctx context.Context, iface string) (any, error) {
+	return h.withInterfaceLockResult(iface, func() (any, error) {
+		return h.handleUpLocked(ctx, iface)
+	})
+}
+
+func (h *IPCHandler) handleUpLocked(ctx context.Context, iface string) (any, error) {
 	h.progress(ctx, "up: 读取接口配置 interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
@@ -177,13 +184,15 @@ func (h *IPCHandler) handleDown(ctx context.Context, iface string) error {
 	if iface == "" {
 		return errors.New("interface is required")
 	}
-	h.progress(ctx, "down: 停止接口 interface=%s", iface)
-	if err := h.manager.StopInterface(iface); err != nil {
-		h.progress(ctx, "down: 停止失败 interface=%s error=%v", iface, err)
-		return err
-	}
-	h.progress(ctx, "down: 接口已停止 interface=%s", iface)
-	return nil
+	return h.withInterfaceLock(iface, func() error {
+		h.progress(ctx, "down: 停止接口 interface=%s", iface)
+		if err := h.manager.StopInterface(iface); err != nil {
+			h.progress(ctx, "down: 停止失败 interface=%s error=%v", iface, err)
+			return err
+		}
+		h.progress(ctx, "down: 接口已停止 interface=%s", iface)
+		return nil
+	})
 }
 
 func (h *IPCHandler) handleStatus(iface string) (any, error) {
@@ -204,6 +213,12 @@ func (h *IPCHandler) handleStatus(iface string) (any, error) {
 }
 
 func (h *IPCHandler) handleSync(ctx context.Context, iface string) (any, error) {
+	return h.withInterfaceLockResult(iface, func() (any, error) {
+		return h.handleSyncLocked(ctx, iface)
+	})
+}
+
+func (h *IPCHandler) handleSyncLocked(ctx context.Context, iface string) (any, error) {
 	h.progress(ctx, "sync: 读取接口配置 interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
@@ -250,6 +265,7 @@ func (h *IPCHandler) handleDDNSForceUpdate(ctx context.Context, iface string) (a
 	if err != nil {
 		return nil, err
 	}
+	monitor.SetInterfaceLocker(h.locks)
 
 	if iface != "" {
 		h.progress(ctx, "ddns-update: 检查接口 interface=%s", iface)
@@ -281,6 +297,23 @@ func (h *IPCHandler) handleDDNSForceUpdate(ctx context.Context, iface string) (a
 	results, err := monitor.CheckOnceWithResults(ctx)
 	h.progress(ctx, "ddns-update: 全部检查完成 results=%d", len(results))
 	return map[string]string{"output": formatDDNSResults(results)}, ignoreResultErrors(results, err)
+}
+
+func (h *IPCHandler) withInterfaceLock(name string, fn func() error) error {
+	if h == nil || h.locks == nil || name == "" {
+		return fn()
+	}
+	return h.locks.WithInterfaceLock(name, fn)
+}
+
+func (h *IPCHandler) withInterfaceLockResult(name string, fn func() (any, error)) (any, error) {
+	var out any
+	err := h.withInterfaceLock(name, func() error {
+		var innerErr error
+		out, innerErr = fn()
+		return innerErr
+	})
+	return out, err
 }
 
 func ignoreResultErrors(results []DDNSCheckResult, err error) error {

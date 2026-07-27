@@ -38,15 +38,20 @@ func (f *daemonRunner) Stop(ctx context.Context) error {
 }
 
 type fakeBoot struct {
-	err   error
-	calls int
-	done  chan struct{}
+	err     error
+	calls   int
+	done    chan struct{}
+	waitCtx bool
 }
 
-func (f *fakeBoot) Run() error {
+func (f *fakeBoot) Run(ctx context.Context) error {
 	f.calls++
 	if f.done != nil {
 		close(f.done)
+	}
+	if f.waitCtx {
+		<-ctx.Done()
+		return nil
 	}
 	return f.err
 }
@@ -70,6 +75,25 @@ func TestDaemonRunShutdown(t *testing.T) {
 	if r.stopped != 1 {
 		t.Fatal("service stop should be called once")
 	}
+}
+
+func TestDaemonShutdownCancelsBootStarter(t *testing.T) {
+	r := &daemonRunner{}
+	bootDone := make(chan struct{})
+	b := BootStarterFunc(func(ctx context.Context) error {
+		<-ctx.Done()
+		close(bootDone)
+		return nil
+	})
+	d := NewDaemon(r, b)
+
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if err := d.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	waitBoot(t, bootDone)
 }
 
 func TestDaemonRunErrors(t *testing.T) {
@@ -100,7 +124,7 @@ func TestDaemonStartsServiceBeforeBootCompletes(t *testing.T) {
 	r := &daemonRunner{}
 	bootStarted := make(chan struct{})
 	releaseBoot := make(chan struct{})
-	b := BootStarterFunc(func() error {
+	b := BootStarterFunc(func(ctx context.Context) error {
 		close(bootStarted)
 		<-releaseBoot
 		return nil
@@ -117,10 +141,10 @@ func TestDaemonStartsServiceBeforeBootCompletes(t *testing.T) {
 	close(releaseBoot)
 }
 
-type BootStarterFunc func() error
+type BootStarterFunc func(context.Context) error
 
-func (f BootStarterFunc) Run() error {
-	return f()
+func (f BootStarterFunc) Run(ctx context.Context) error {
+	return f(ctx)
 }
 
 func waitBoot(t *testing.T, done <-chan struct{}) {

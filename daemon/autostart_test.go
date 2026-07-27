@@ -1,25 +1,33 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"github.com/wg-quick-win/wg-quick-win/wireguard"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 type fakeStarter struct {
+	mu      sync.Mutex
 	calls   map[string]int
 	fail    map[string]int
 	configs []*wgconfig.InterfaceConfig
+	status  map[string]*wireguard.Status
 }
 
 func (f *fakeStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.calls == nil {
 		f.calls = map[string]int{}
 	}
@@ -30,6 +38,25 @@ func (f *fakeStarter) StartInterface(cfg *wgconfig.InterfaceConfig) error {
 	}
 	f.configs = append(f.configs, cfg)
 	return nil
+}
+
+func (f *fakeStarter) GetStatus(name string) (*wireguard.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.status == nil {
+		return nil, fmt.Errorf("interface %s not found", name)
+	}
+	status, ok := f.status[name]
+	if !ok {
+		return nil, fmt.Errorf("interface %s not found", name)
+	}
+	return status, nil
+}
+
+func (f *fakeStarter) callCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[name]
 }
 
 type fakePreflightStarter struct {
@@ -104,6 +131,65 @@ func TestStartOnBootReportsFailures(t *testing.T) {
 	joined := strings.Join(logs, "\n")
 	if !strings.Contains(joined, "开机启动接口失败 interface=wg0") {
 		t.Fatalf("failure should be reported, got logs:\n%s", joined)
+	}
+}
+
+func TestStartOnBootSkipsRunningInterface(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.Enabled = true
+	cfg.StartOnBoot.ConfigDir = dir
+
+	st := &fakeStarter{status: map[string]*wireguard.Status{
+		"wg0": {Name: "wg0", Running: true},
+	}}
+	if err := StartOnBoot(cfg, st); err != nil {
+		t.Fatalf("StartOnBoot failed: %v", err)
+	}
+	if got := st.callCount("wg0"); got != 0 {
+		t.Fatalf("running interface should not be started again, got %d calls", got)
+	}
+}
+
+func TestStartOnBootMonitorRetriesAcrossTicks(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.Enabled = true
+	cfg.StartOnBoot.ConfigDir = dir
+
+	st := &fakeStarter{fail: map[string]int{"wg0": 3}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- startOnBootMonitorWithInterval(ctx, cfg, st, nil, 10*time.Millisecond)
+	}()
+
+	deadline := time.After(time.Second)
+	for {
+		if st.callCount("wg0") >= 4 {
+			cancel()
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("monitor should retry on later ticks, got %d calls", st.callCount("wg0"))
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("monitor returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("monitor did not stop")
 	}
 }
 

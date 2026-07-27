@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,12 +14,15 @@ import (
 )
 
 type fakeResolver struct {
+	mu      sync.Mutex
 	ips     map[string][]net.IP
 	err     error
 	queries []string
 }
 
 func (r *fakeResolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.queries = append(r.queries, host)
 	if r.err != nil {
 		return nil, r.err
@@ -37,11 +41,14 @@ type endpointUpdate struct {
 }
 
 type fakeEndpointUpdater struct {
+	mu      sync.Mutex
 	updates []endpointUpdate
 	err     error
 }
 
 func (u *fakeEndpointUpdater) UpdatePeerEndpoint(iface string, peer wgtypes.Key, endpoint *net.UDPAddr) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	if u.err != nil {
 		return u.err
 	}
@@ -51,6 +58,12 @@ func (u *fakeEndpointUpdater) UpdatePeerEndpoint(iface string, peer wgtypes.Key,
 		endpoint: endpoint,
 	})
 	return nil
+}
+
+func (u *fakeEndpointUpdater) updateCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.updates)
 }
 
 type fakeStatusEndpointUpdater struct {
@@ -333,6 +346,80 @@ func TestDDNSMonitorSetInterfacesReconcilesConfigSet(t *testing.T) {
 	}
 }
 
+func TestDDNSMonitorRunsPerInterfaceTasks(t *testing.T) {
+	peer0 := testPeerKey(t)
+	peer1 := testPeerKey(t)
+	res := &fakeResolver{ips: map[string][]net.IP{
+		"peer0.example.com": {net.ParseIP("203.0.113.10")},
+		"peer1.example.com": {net.ParseIP("203.0.113.11")},
+	}}
+	updater := &fakeEndpointUpdater{}
+	cfg := &wgconfig.DDNSConfig{Enabled: true, Interval: 10 * time.Millisecond}
+	monitor, err := NewDDNSMonitor(cfg, res, updater)
+	if err != nil {
+		t.Fatalf("new monitor failed: %v", err)
+	}
+	if err := monitor.SetInterfaces(map[string]*wgconfig.InterfaceConfig{
+		"wg0": testDDNSInterface("wg0", peer0, "peer0.example.com", 51820),
+		"wg1": testDDNSInterface("wg1", peer1, "peer1.example.com", 51820),
+	}); err != nil {
+		t.Fatalf("set interfaces failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := monitor.Start(ctx); err != nil {
+		t.Fatalf("start monitor failed: %v", err)
+	}
+	waitFor(t, time.Second, func() bool { return updater.updateCount() >= 2 })
+	if err := monitor.Stop(context.Background()); err != nil {
+		t.Fatalf("stop monitor failed: %v", err)
+	}
+}
+
+func TestDDNSMonitorUsesInterfaceLock(t *testing.T) {
+	peer := testPeerKey(t)
+	res := &fakeResolver{ips: map[string][]net.IP{
+		"peer.example.com": {net.ParseIP("203.0.113.10")},
+	}}
+	updater := &fakeEndpointUpdater{}
+	monitor := newTestDDNSMonitor(t, res, updater)
+	locks := NewInterfaceLocks()
+	monitor.SetInterfaceLocker(locks)
+	if err := monitor.AddInterface(testDDNSInterface("wg0", peer, "peer.example.com", 51820)); err != nil {
+		t.Fatalf("add interface failed: %v", err)
+	}
+
+	release := make(chan struct{})
+	locked := make(chan struct{})
+	go func() {
+		_ = locks.WithInterfaceLock("wg0", func() error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = monitor.CheckOnceWithResults(context.Background())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("DDNS should wait for the interface lock")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("DDNS did not continue after interface lock was released")
+	}
+}
+
 func newTestDDNSMonitor(t *testing.T, res *fakeResolver, updater EndpointUpdater) *DDNSMonitor {
 	t.Helper()
 	cfg := &wgconfig.DDNSConfig{Enabled: true, Interval: time.Minute}
@@ -341,6 +428,18 @@ func newTestDDNSMonitor(t *testing.T, res *fakeResolver, updater EndpointUpdater
 		t.Fatalf("new monitor failed: %v", err)
 	}
 	return monitor
+}
+
+func waitFor(t *testing.T, timeout time.Duration, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ready() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition was not met before timeout")
 }
 
 func testDDNSInterface(name string, peer wgtypes.Key, host string, port int) *wgconfig.InterfaceConfig {

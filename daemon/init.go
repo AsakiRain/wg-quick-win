@@ -20,6 +20,7 @@ type Runtime struct {
 	Logger         *logger.Logger
 	LogFlush       bool
 	WgManager      *wireguard.WgBinManager
+	InterfaceLocks *InterfaceLocks
 	Resolver       resolver.Resolver
 	ConfigPath     string
 	NewIPCListener func() (net.Listener, error)
@@ -137,12 +138,13 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 	syncLogger(lg, cfg.Log.Flush)
 
 	return &Runtime{
-		Config:     cfg,
-		Logger:     lg,
-		LogFlush:   cfg.Log.Flush,
-		WgManager:  mgr,
-		Resolver:   res,
-		ConfigPath: configPath,
+		Config:         cfg,
+		Logger:         lg,
+		LogFlush:       cfg.Log.Flush,
+		WgManager:      mgr,
+		InterfaceLocks: NewInterfaceLocks(),
+		Resolver:       res,
+		ConfigPath:     configPath,
 		NewIPCListener: func() (net.Listener, error) {
 			return ipc.ListenNamedPipeWithOptions("", opts.AllowInteractiveIPC)
 		},

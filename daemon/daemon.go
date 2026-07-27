@@ -18,13 +18,14 @@ type Runner interface {
 
 // BootStarter 抽象开机启动器。
 type BootStarter interface {
-	Run() error
+	Run(ctx context.Context) error
 }
 
 // Daemon 协调服务与开机启动逻辑。
 type Daemon struct {
 	service     Runner
 	bootStarter BootStarter
+	bootCancel  context.CancelFunc
 }
 
 // NewDaemon 创建守护进程协调器。
@@ -56,8 +57,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return fmt.Errorf("service start failed: %w", err)
 	}
 	if d.bootStarter != nil {
+		bootCtx, cancel := context.WithCancel(ctx)
+		d.bootCancel = cancel
 		go func() {
-			_ = d.bootStarter.Run()
+			_ = d.bootStarter.Run(bootCtx)
 		}()
 	}
 	return nil
@@ -71,6 +74,9 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 	if d.service == nil {
 		return nil
 	}
+	if d.bootCancel != nil {
+		d.bootCancel()
+	}
 	if err := d.service.Stop(ctx); err != nil {
 		return fmt.Errorf("service stop failed: %w", err)
 	}
@@ -83,8 +89,8 @@ type autoStarter struct {
 	reporter AutoStartReporter
 }
 
-func (a *autoStarter) Run() error {
-	err := StartOnBootWithReporter(a.cfg, a.starter, a.reporter)
+func (a *autoStarter) Run(ctx context.Context) error {
+	err := StartOnBootMonitor(ctx, a.cfg, a.starter, a.reporter)
 	if err != nil {
 		reportAutoStart(a.reporter, "开机启动流程失败 error=%v", err)
 	}
@@ -102,7 +108,8 @@ func BuildDaemon(rt *Runtime) (*Daemon, error) {
 		return nil, err
 	}
 	svc := NewService(component)
-	bs := &autoStarter{cfg: rt.Config, starter: newResolvingStarter(rt.Resolver, rt.WgManager), reporter: runtimeAutoStartReporter(rt)}
+	starter := newLockedStarter(newResolvingStarter(rt.Resolver, rt.WgManager), rt.InterfaceLocks)
+	bs := &autoStarter{cfg: rt.Config, starter: starter, reporter: runtimeAutoStartReporter(rt)}
 	return NewDaemon(svc, bs), nil
 }
 
@@ -154,6 +161,7 @@ func (c *ddnsServiceComponent) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	monitor.SetInterfaceLocker(c.rt.InterfaceLocks)
 	monitor.SetReporter(c.logDDNSResults)
 
 	watcher, err := NewInterfaceWatcher(c.rt.Config.StartOnBoot.ConfigDir, defaultWatchInterval, monitor)
