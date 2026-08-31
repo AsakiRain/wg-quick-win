@@ -1,10 +1,13 @@
 package wireguard
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,11 +16,52 @@ import (
 )
 
 type fakeNetConfig struct {
-	addresses []string
-	mtus      []int
-	dns       [][]net.IP
-	routes    []string
-	deleted   []string
+	addresses  []string
+	mtus       []int
+	dns        [][]net.IP
+	routes     []string
+	deleted    []string
+	addressErr error
+}
+
+type fakeNetworkProfileTracker struct {
+	mu         sync.Mutex
+	identity   *networkProfileIdentity
+	captured   []string
+	cleaned    []string
+	cleanupErr error
+}
+
+func (f *fakeNetworkProfileTracker) Capture(name string, _ time.Duration) (*networkProfileIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.captured = append(f.captured, name)
+	if f.identity == nil {
+		f.identity = &networkProfileIdentity{InterfaceName: name, AdapterGUID: testAdapterGUID, ProfileGUID: testProfileGUID}
+	}
+	return f.identity, nil
+}
+
+func (f *fakeNetworkProfileTracker) LoadCurrent(string) (*networkProfileIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.identity == nil {
+		return nil, os.ErrNotExist
+	}
+	return f.identity, nil
+}
+
+func (f *fakeNetworkProfileTracker) Cleanup(identity *networkProfileIdentity, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleaned = append(f.cleaned, identity.ProfileGUID)
+	return f.cleanupErr
+}
+
+func (f *fakeNetworkProfileTracker) snapshot() (captured, cleaned []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.captured...), append([]string(nil), f.cleaned...)
 }
 
 type commandCall struct {
@@ -39,9 +83,68 @@ func fakeWintunPath(t *testing.T) string {
 	return path
 }
 
+func TestGetStatusAdoptsDiscoveredConfiguredUserspaceProfile(t *testing.T) {
+	dir := t.TempDir()
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wgBin := filepath.Join(dir, "custom-userspace.exe")
+	wgTool := filepath.Join(dir, "wg.exe")
+	if err := os.WriteFile(wgTool, []byte("fake"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "wg-external.conf")
+	config := "[Interface]\nPrivateKey = " + privateKey.String() + "\nWgBin = " + wgBin + "\n"
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	profiles := &fakeNetworkProfileTracker{}
+	mgr := NewWgBinManager("official.exe", dir)
+	mgr.SetDiscoverExisting(true)
+	mgr.profilesAPI = profiles
+	mgr.wgTool = wgTool
+	mgr.runCmd = func(name string, args ...string) ([]byte, error) {
+		if name == wgTool && strings.Join(args, " ") == "show interfaces" {
+			return []byte("wg-external\n"), nil
+		}
+		return nil, nil
+	}
+
+	status, err := mgr.GetStatus("wg-external")
+	if err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	if !status.Running || status.WgBin != wgBin {
+		t.Fatalf("unexpected status: %#v", status)
+	}
+	captured, _ := profiles.snapshot()
+	if len(captured) != 1 || captured[0] != "wg-external" {
+		t.Fatalf("discovered userspace profile was not adopted: %#v", captured)
+	}
+}
+
+func TestDeferredNetworkProfileCleanupDoesNotBlockInterfaceLifecycle(t *testing.T) {
+	identity := &networkProfileIdentity{InterfaceName: "wg0", AdapterGUID: testAdapterGUID, ProfileGUID: testProfileGUID}
+	profiles := &fakeNetworkProfileTracker{
+		identity:   identity,
+		cleanupErr: fmt.Errorf("%w: adapter still exists", errNetworkProfileCleanupDeferred),
+	}
+	mgr := NewWgBinManager("", "")
+	mgr.profilesAPI = profiles
+	mgr.profiles["wg0"] = identity
+	if err := mgr.cleanupNetworkProfile("wg0"); err != nil {
+		t.Fatalf("deferred cleanup should not block lifecycle: %v", err)
+	}
+	if profile := mgr.profileFor("wg0"); profile != nil {
+		t.Fatalf("deferred identity should be released for a replacement adapter: %#v", profile)
+	}
+}
+
 func (f *fakeNetConfig) SetIPAddress(iface, ip, mask string) error {
 	f.addresses = append(f.addresses, iface+" "+ip+" "+mask)
-	return nil
+	return f.addressErr
 }
 
 func (f *fakeNetConfig) SetMTU(iface string, mtu int) error {
@@ -66,6 +169,8 @@ func (f *fakeNetConfig) SetDNS(iface string, dns []net.IP) error {
 
 func TestWgBinManagerStartStop(t *testing.T) {
 	mgr := NewWgBinManager(os.Args[0], "")
+	profiles := &fakeNetworkProfileTracker{}
+	mgr.profilesAPI = profiles
 	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
@@ -106,6 +211,13 @@ func TestWgBinManagerStartStop(t *testing.T) {
 
 	if len(mgr.ListInterfaces()) != 0 {
 		t.Fatal("manager should be empty after stop")
+	}
+	captured, cleaned := profiles.snapshot()
+	if len(captured) != 1 || captured[0] != "sleep" {
+		t.Fatalf("network profile was not captured: %#v", captured)
+	}
+	if len(cleaned) == 0 || cleaned[0] != testProfileGUID {
+		t.Fatalf("network profile was not cleaned: %#v", cleaned)
 	}
 }
 
@@ -187,6 +299,8 @@ func TestWgBinManagerDuplicateStart(t *testing.T) {
 
 func TestWgBinManagerAutoCleanupOnExit(t *testing.T) {
 	mgr := NewWgBinManager(os.Args[0], "")
+	profiles := &fakeNetworkProfileTracker{}
+	mgr.profilesAPI = profiles
 	mgr.SetWintunPath(fakeWintunPath(t))
 	mgr.newInstance = func(name, bin string) *WgBinInstance {
 		inst := NewWgBinInstance(name, bin)
@@ -206,13 +320,52 @@ func TestWgBinManagerAutoCleanupOnExit(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if len(mgr.ListInterfaces()) == 0 {
+		_, cleaned := profiles.snapshot()
+		if len(mgr.ListInterfaces()) == 0 && len(cleaned) > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("instance should be auto-cleaned after process exit")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestWgBinManagerCleansProfileWhenStartupFails(t *testing.T) {
+	profiles := &fakeNetworkProfileTracker{}
+	mgr := NewWgBinManager(os.Args[0], "")
+	mgr.profilesAPI = profiles
+	mgr.SetWintunPath(fakeWintunPath(t))
+	mgr.newInstance = func(name, bin string) *WgBinInstance {
+		inst := NewWgBinInstance(name, bin)
+		inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
+		inst.Env = []string{"WG_HELPER_PROCESS=1"}
+		return inst
+	}
+	mgr.newUAPI = func(iface string) (*UAPIClient, error) {
+		return NewUAPIClientWithBackend(iface, &mockBackend{})
+	}
+	mgr.netcfg = &fakeNetConfig{addressErr: errors.New("set address failed")}
+
+	_, address, _ := net.ParseCIDR("10.0.0.2/24")
+	address.IP = net.ParseIP("10.0.0.2")
+	err := mgr.StartInterface(&wgconfig.InterfaceConfig{
+		Name:    "sleep",
+		WgBin:   os.Args[0],
+		Address: []net.IPNet{*address},
+	})
+	if err == nil || !strings.Contains(err.Error(), "set address failed") {
+		t.Fatalf("expected network setup failure, got %v", err)
+	}
+	if len(mgr.ListInterfaces()) != 0 {
+		t.Fatalf("failed interface remained managed: %#v", mgr.ListInterfaces())
+	}
+	captured, cleaned := profiles.snapshot()
+	if len(captured) != 1 || captured[0] != "sleep" {
+		t.Fatalf("network profile was not captured before configuration: %#v", captured)
+	}
+	if len(cleaned) != 1 || cleaned[0] != testProfileGUID {
+		t.Fatalf("network profile was not cleaned during rollback: %#v", cleaned)
 	}
 }
 

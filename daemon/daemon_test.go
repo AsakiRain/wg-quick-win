@@ -96,6 +96,26 @@ func TestDaemonShutdownCancelsBootStarter(t *testing.T) {
 	waitBoot(t, bootDone)
 }
 
+func TestDaemonSystemShutdownStopsInterfaces(t *testing.T) {
+	r := &daemonRunner{}
+	d := NewDaemon(r, nil)
+	interfacesStopped := 0
+	d.stopInterfacesOnShutdown = func() { interfacesStopped++ }
+
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if err := d.ShutdownForSystem(context.Background()); err != nil {
+		t.Fatalf("system shutdown failed: %v", err)
+	}
+	if r.stopped != 1 {
+		t.Fatal("service should stop during system shutdown")
+	}
+	if interfacesStopped != 1 {
+		t.Fatal("interfaces should always stop during system shutdown")
+	}
+}
+
 func TestDaemonRunErrors(t *testing.T) {
 	d := NewDaemon(nil, nil)
 	if err := d.Run(context.Background()); err == nil {
@@ -199,6 +219,61 @@ func TestBuildDaemonWithDDNSComponent(t *testing.T) {
 	}
 	if err := svc.Stop(context.Background()); err != nil {
 		t.Fatalf("service stop failed: %v", err)
+	}
+}
+
+func TestBuildDaemonHonorsStopInterfacesOnExitDuringSystemShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop bool
+	}{
+		{name: "enabled", stop: true},
+		{name: "disabled", stop: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := wgconfig.DefaultGlobalConfig()
+			cfg.Service.StopInterfacesOnExit = tc.stop
+			rt := &Runtime{
+				Config:    cfg,
+				WgManager: wireguard.NewWgBinManager("", t.TempDir()),
+			}
+			d, err := BuildDaemon(rt)
+			if err != nil {
+				t.Fatalf("build daemon failed: %v", err)
+			}
+			if got := d.stopInterfacesOnShutdown != nil; got != tc.stop {
+				t.Fatalf("shutdown interface hook present=%v, want %v", got, tc.stop)
+			}
+		})
+	}
+}
+
+func TestNetworkProfileReaperRunsPeriodicallyAndStops(t *testing.T) {
+	called := make(chan struct{}, 2)
+	component := &networkProfileReaperComponent{
+		interval: 5 * time.Millisecond,
+		reconcile: func() (wireguard.NetworkProfileReconcileResult, error) {
+			called <- struct{}{}
+			return wireguard.NetworkProfileReconcileResult{}, nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := component.Start(ctx); err != nil {
+		t.Fatalf("start reaper failed: %v", err)
+	}
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("profile reaper did not run")
+	}
+	if err := component.Stop(context.Background()); err != nil {
+		t.Fatalf("stop reaper failed: %v", err)
+	}
+	callsAfterStop := len(called)
+	time.Sleep(20 * time.Millisecond)
+	if len(called) != callsAfterStop {
+		t.Fatal("profile reaper ran after stop")
 	}
 }
 

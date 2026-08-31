@@ -144,6 +144,14 @@ The default output is `bin\wg-quick-win.exe`, with version, commit, and build ti
 
 The package is written to `bin\wg-quick-win-<version>-windows-amd64.zip`.
 
+## Windows Network Profile Cleanup
+
+When a typical userspace WireGuard program recreates an adapter through Wintun, Windows may assign a new Adapter GUID and retain historical Network Profiles such as `wg0 2` or `wg0 3`. To prevent these records from accumulating, wg-quick-win marks managed userspace Profiles with a `Description` beginning with `DO_NOT_EDIT:WG_QUICK_WIN_NETPROFILE:`.
+
+After an interface closes, wg-quick-win deletes only the exact Profile GUID and linked Signatures when the Adapter is gone and the marker still matches. It never deletes active interfaces, official NT Profiles, unmarked Profiles, or Profiles whose `Description` was edited by the user; editing the marker opts that Profile out of automatic cleanup. If Adapter removal is slow, startup and background checks finish the cleanup later.
+
+With `stop_interfaces_on_exit = false`, the service does not stop or clean interfaces for an ordinary stop, service restart, or Windows shutdown. On its next start, it re-adopts a live userspace interface by matching the interface name reported by `wg.exe` with a config that explicitly sets `WgBin`. It does not verify the process path or restart the process. If an interface disappeared or was recreated while the service was stopped, the old Profile is cleaned and the replacement is marked. Run `wg-quick-win.exe sync <interface>` if the external restart did not restore the full network configuration.
+
 ## Configuration
 
 ### WireGuard Backends
@@ -257,7 +265,7 @@ C:\opt\bin\wg-quick-win\logs\<interface>.log
 - When `[start_on_boot].enabled = true`, the service checks target interfaces every `[start_on_boot].interval` seconds. If an interface is not running or was stopped externally, the service tries to start it again; already running interfaces are skipped.
 - `[start_on_boot].only_ifaces` only controls automatic startup/keepalive; `[ddns].only_ifaces` only controls DDNS monitoring. They do not affect each other.
 - DDNS monitoring runs on a separate timer per interface. For the same interface, `up`, `sync`, `down`, automatic keepalive, and DDNS updates are serialized so they do not modify runtime config at the same time.
-- `[service].stop_interfaces_on_exit = true` stops interfaces when the service stops; set it to `false` to leave interfaces running. This value is read when the service process starts, so changing the config requires restarting the service before it affects the next stop/uninstall.
+- With `[service].stop_interfaces_on_exit = true`, an ordinary stop, service restart, or Windows shutdown attempts to close interfaces. With `false`, no service stop signal actively closes or cleans interfaces; that work is deferred until the next service start. The value is read when the service starts, so restart the service after changing it.
 
 ## Troubleshooting
 

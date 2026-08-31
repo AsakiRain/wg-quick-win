@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,9 +13,19 @@ import (
 )
 
 func TestWgBinInstanceStartStop(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "interrupted")
+	ready := filepath.Join(dir, "ready")
 	inst := NewWgBinInstance("sleep", os.Args[0])
+	inst.interrupt = func(proc *os.Process) error {
+		err := interruptWgBinProcess(proc)
+		if err != nil {
+			t.Logf("graceful interrupt failed: %v", err)
+		}
+		return err
+	}
 	inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
-	inst.Env = []string{"WG_HELPER_PROCESS=1"}
+	inst.Env = []string{"WG_HELPER_PROCESS=1", "WG_INTERRUPT_MARKER=" + marker, "WG_INTERRUPT_READY=" + ready}
 
 	if err := inst.Start(context.Background()); err != nil {
 		t.Fatalf("start failed: %v", err)
@@ -22,12 +33,56 @@ func TestWgBinInstanceStartStop(t *testing.T) {
 	if !inst.IsRunning() {
 		t.Fatal("instance should be running")
 	}
+	waitForTestFile(t, ready, 2*time.Second)
 
 	if err := inst.Stop(2 * time.Second); err != nil {
 		t.Fatalf("stop failed: %v", err)
 	}
 	if err := inst.Wait(); err != nil {
 		t.Fatalf("wait should return nil after stop: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("helper did not handle the graceful interrupt: %v", err)
+	}
+}
+
+func TestWgBinInstanceStopForcesExitAfterGracePeriod(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	inst := NewWgBinInstance("sleep", os.Args[0])
+	inst.BinArgs = []string{"-test.run=TestWgBinHelperProcess", "--"}
+	inst.Env = []string{"WG_HELPER_PROCESS=1", "WG_INTERRUPT_READY=" + ready}
+	inst.interrupt = func(*os.Process) error { return nil }
+
+	if err := inst.Start(context.Background()); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	waitForTestFile(t, ready, 2*time.Second)
+
+	started := time.Now()
+	if err := inst.Stop(100 * time.Millisecond); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+	elapsed := time.Since(started)
+	if elapsed < 80*time.Millisecond {
+		t.Fatalf("process was killed before the graceful timeout elapsed: %v", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("forced fallback took too long: %v", elapsed)
+	}
+}
+
+func waitForTestFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -230,7 +285,23 @@ func TestWgBinHelperProcess(t *testing.T) {
 
 	switch mode {
 	case "sleep":
-		time.Sleep(30 * time.Second)
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, os.Interrupt)
+		defer signal.Stop(term)
+		if ready := os.Getenv("WG_INTERRUPT_READY"); ready != "" {
+			if err := os.WriteFile(ready, []byte("ready"), 0644); err != nil {
+				os.Exit(4)
+			}
+		}
+		select {
+		case <-term:
+			if marker := os.Getenv("WG_INTERRUPT_MARKER"); marker != "" {
+				if err := os.WriteFile(marker, []byte("interrupted"), 0644); err != nil {
+					os.Exit(4)
+				}
+			}
+		case <-time.After(30 * time.Second):
+		}
 		os.Exit(0)
 	case "exit3":
 		os.Exit(3)

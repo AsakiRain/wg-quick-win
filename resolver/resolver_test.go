@@ -83,6 +83,24 @@ func TestCacheLRU(t *testing.T) {
 	}
 }
 
+func TestCacheLRURefreshesRecentlyUsedRecord(t *testing.T) {
+	cache := NewCache(CacheConfig{Size: 2})
+	expires := time.Now().Add(time.Hour)
+	cache.Set("host1.com", &DNSRecord{Expires: expires})
+	cache.Set("host2.com", &DNSRecord{Expires: expires})
+	if _, ok := cache.Get("host1.com"); !ok {
+		t.Fatal("host1.com should exist")
+	}
+	cache.Set("host3.com", &DNSRecord{Expires: expires})
+
+	if _, ok := cache.Get("host2.com"); ok {
+		t.Fatal("least recently used host2.com should be evicted")
+	}
+	if _, ok := cache.Get("host1.com"); !ok {
+		t.Fatal("recently used host1.com should remain")
+	}
+}
+
 // TestCacheDelete 测试删除缓存
 func TestCacheDelete(t *testing.T) {
 	config := CacheConfig{

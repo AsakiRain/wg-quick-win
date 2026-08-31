@@ -64,10 +64,12 @@ func (netshConfigurator) SetDNS(iface string, dns []net.IP) error {
 // WgBinManager 管理多个 WireGuard 用户态实例。
 type WgBinManager struct {
 	mu          sync.RWMutex
+	profileMu   sync.Mutex
 	instances   map[string]*WgBinInstance
 	official    map[string]string
 	officialCfg map[string]string
 	hooks       map[string]ifaceHooks
+	profiles    map[string]*networkProfileIdentity
 	officialBin string
 	configDir   string
 	logDir      string
@@ -79,6 +81,7 @@ type WgBinManager struct {
 	netcfg      networkConfigurator
 	wgTool      string
 	runCmd      func(name string, args ...string) ([]byte, error)
+	profilesAPI networkProfileTracker
 }
 
 // SetLogDir sets the directory used for per-interface WgBin stdout/stderr logs.
@@ -121,11 +124,12 @@ func (m *WgBinManager) SetDiscoverExisting(discover bool) {
 
 // NewWgBinManager 创建管理器。
 func NewWgBinManager(officialBin, configDir string) *WgBinManager {
-	return &WgBinManager{
+	mgr := &WgBinManager{
 		instances:   make(map[string]*WgBinInstance),
 		official:    make(map[string]string),
 		officialCfg: make(map[string]string),
 		hooks:       make(map[string]ifaceHooks),
+		profiles:    make(map[string]*networkProfileIdentity),
 		officialBin: officialBin,
 		configDir:   configDir,
 		newInstance: NewWgBinInstance,
@@ -136,6 +140,10 @@ func NewWgBinManager(officialBin, configDir string) *WgBinManager {
 			return exec.Command(name, args...).CombinedOutput()
 		},
 	}
+	if configDir != "" {
+		mgr.profilesAPI = newNetworkProfileTracker(filepath.Join(runtimeBaseDir(configDir), "runtime", "userspace-profiles"))
+	}
+	return mgr
 }
 
 // StartInterface 启动指定接口。
@@ -229,21 +237,18 @@ func (m *WgBinManager) startUserspaceInterfaceWithProgress(cfg *wgconfig.Interfa
 		return err
 	}
 	reportProgress(progress, "WgBin 进程已启动 interface=%s", cfg.Name)
+	m.captureNetworkProfile(cfg.Name, progress)
 
 	reportProgress(progress, "写入 WireGuard 配置 interface=%s", cfg.Name)
 	if err := m.applyWireGuardConfigWithProgress(cfg, 5*time.Second, progress); err != nil {
-		_ = inst.Stop(2 * time.Second)
-		m.cleanupInstance(cfg.Name)
-		return err
+		return m.abortUserspaceStart(cfg.Name, inst, err, progress)
 	}
 	reportProgress(progress, "WireGuard 配置已写入 interface=%s", cfg.Name)
 
 	reportProgress(progress, "配置 Windows 网络 interface=%s", cfg.Name)
 	routes, err := m.configureNetwork(cfg)
 	if err != nil {
-		_ = inst.Stop(2 * time.Second)
-		m.cleanupInstance(cfg.Name)
-		return err
+		return m.abortUserspaceStart(cfg.Name, inst, err, progress)
 	}
 	m.mu.Lock()
 	if h, ok := m.hooks[cfg.Name]; ok {
@@ -252,25 +257,42 @@ func (m *WgBinManager) startUserspaceInterfaceWithProgress(cfg *wgconfig.Interfa
 	}
 	m.mu.Unlock()
 	reportProgress(progress, "Windows 网络已配置 interface=%s routes=%d", cfg.Name, len(routes))
+	m.captureNetworkProfile(cfg.Name, progress)
 
 	if err := ExecuteHook(cfg.PostUp, cfg.Name); err != nil {
-		_ = inst.Stop(2 * time.Second)
-		m.cleanupInstance(cfg.Name)
-		return err
+		return m.abortUserspaceStart(cfg.Name, inst, err, progress)
 	}
 
 	// 进程自然退出时自动从管理器移除
 	go func(name string, i *WgBinInstance) {
 		_ = i.Wait()
 		m.mu.Lock()
+		owned := false
 		if cur, ok := m.instances[name]; ok && cur == i {
+			owned = true
 			delete(m.instances, name)
 			delete(m.hooks, name)
 		}
 		m.mu.Unlock()
+		if owned {
+			_ = m.cleanupNetworkProfile(name)
+		}
 	}(cfg.Name, inst)
 
 	return nil
+}
+
+func (m *WgBinManager) abortUserspaceStart(name string, inst *WgBinInstance, cause error, progress func(format string, args ...any)) error {
+	// Retry capture before stopping in case NLM had not published the profile
+	// immediately after the process started.
+	m.captureNetworkProfile(name, progress)
+	stopErr := inst.Stop(2 * time.Second)
+	profileErr := m.cleanupNetworkProfile(name)
+	m.cleanupInstance(name)
+	if profileErr != nil {
+		profileErr = fmt.Errorf("启动回滚时清理 Windows Network Profile 失败: %w", profileErr)
+	}
+	return errors.Join(cause, stopErr, profileErr)
 }
 
 func (m *WgBinManager) startOfficialTunnelWithProgress(cfg *wgconfig.InterfaceConfig, bin string, progress func(format string, args ...any)) error {
@@ -430,14 +452,18 @@ func (m *WgBinManager) runCommand(name string, args ...string) ([]byte, error) {
 }
 
 func (m *WgBinManager) officialTunnelConfigPath(name string) string {
-	base := filepath.Dir(m.configDir)
-	if m.configDir == "" || base == "." {
+	return filepath.Join(runtimeBaseDir(m.configDir), "runtime", "official", name+".conf")
+}
+
+func runtimeBaseDir(configDir string) string {
+	base := filepath.Dir(configDir)
+	if configDir == "" || base == "." {
 		base = filepath.Join(os.Getenv("ProgramData"), "wg-quick-win")
-		if base == "" {
+		if strings.TrimSpace(os.Getenv("ProgramData")) == "" {
 			base = os.TempDir()
 		}
 	}
-	return filepath.Join(base, "runtime", "official", name+".conf")
+	return base
 }
 
 func resolveWGTool(tool string) (string, error) {
@@ -721,6 +747,9 @@ func (m *WgBinManager) StopInterface(name string) error {
 	if !ok {
 		return m.stopDiscoveredInterface(name)
 	}
+	if m.profileFor(name) == nil {
+		m.loadCurrentNetworkProfile(name)
+	}
 
 	if err := ExecuteHook(h.preDown, name); err != nil {
 		return err
@@ -733,18 +762,20 @@ func (m *WgBinManager) StopInterface(name string) error {
 	if err := inst.Stop(5 * time.Second); err != nil {
 		return err
 	}
-	if err := ExecuteHook(h.postDown, name); err != nil {
-		return err
-	}
-
+	profileErr := m.cleanupNetworkProfile(name)
+	hookErr := ExecuteHook(h.postDown, name)
 	m.cleanupInstance(name)
-	return nil
+	if profileErr != nil {
+		profileErr = fmt.Errorf("接口已停止，但清理 Windows Network Profile 失败: %w", profileErr)
+	}
+	return errors.Join(profileErr, hookErr)
 }
 
 func (m *WgBinManager) stopDiscoveredInterface(name string) error {
 	if !m.shouldDiscoverExisting() || !m.wgToolInterfaceExists(name) {
 		return fmt.Errorf("interface %s not found", name)
 	}
+	m.loadCurrentNetworkProfile(name)
 
 	h := ifaceHooks{}
 	if m.configDir != "" {
@@ -780,10 +811,12 @@ func (m *WgBinManager) stopDiscoveredInterface(name string) error {
 	} else if err := stopInterfaceProcessByName(name); err != nil {
 		return err
 	}
-	if err := ExecuteHook(h.postDown, name); err != nil {
-		return err
+	profileErr := m.cleanupNetworkProfile(name)
+	hookErr := ExecuteHook(h.postDown, name)
+	if profileErr != nil {
+		profileErr = fmt.Errorf("接口已停止，但清理 Windows Network Profile 失败: %w", profileErr)
 	}
-	return nil
+	return errors.Join(profileErr, hookErr)
 }
 
 func (m *WgBinManager) stopOfficialTunnel(name, bin string) error {
@@ -909,6 +942,96 @@ func (m *WgBinManager) cleanupInstance(name string) {
 	delete(m.official, name)
 	delete(m.officialCfg, name)
 	delete(m.hooks, name)
+	delete(m.profiles, name)
+	m.mu.Unlock()
+}
+
+func (m *WgBinManager) captureNetworkProfile(name string, progress func(format string, args ...any)) {
+	if m.profilesAPI == nil {
+		return
+	}
+	if m.profileFor(name) != nil {
+		return
+	}
+	identity, err := m.profilesAPI.Capture(name, 5*time.Second)
+	if identity != nil {
+		m.mu.Lock()
+		m.profiles[name] = identity
+		m.mu.Unlock()
+	}
+	if err != nil {
+		reportProgress(progress, "未能记录 Windows Network Profile interface=%s error=%v", name, err)
+		return
+	}
+	reportProgress(progress, "已记录 Windows Network Profile interface=%s adapter_guid=%s profile_guid=%s", name, identity.AdapterGUID, identity.ProfileGUID)
+}
+
+// ReconcileNetworkProfiles removes marked userspace profiles whose adapters no longer exist.
+func (m *WgBinManager) ReconcileNetworkProfiles() (NetworkProfileReconcileResult, error) {
+	if m == nil || m.profilesAPI == nil {
+		return NetworkProfileReconcileResult{}, nil
+	}
+	reconciler, ok := m.profilesAPI.(networkProfileReconciler)
+	if !ok {
+		return NetworkProfileReconcileResult{}, nil
+	}
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	return reconciler.Reconcile(500 * time.Millisecond)
+}
+
+func (m *WgBinManager) loadCurrentNetworkProfile(name string) {
+	if m.profilesAPI == nil {
+		return
+	}
+	identity, err := m.profilesAPI.LoadCurrent(name)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.profiles[name] = identity
+	m.mu.Unlock()
+}
+
+func (m *WgBinManager) profileFor(name string) *networkProfileIdentity {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.profiles[name]
+}
+
+func (m *WgBinManager) cleanupNetworkProfile(name string) error {
+	if m.profilesAPI == nil {
+		return nil
+	}
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+	identity := m.profileFor(name)
+	if identity == nil {
+		loaded, err := m.profilesAPI.LoadCurrent(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		identity = loaded
+	}
+	if err := m.profilesAPI.Cleanup(identity, 5*time.Second); err != nil {
+		if errors.Is(err, errNetworkProfileCleanupDeferred) {
+			m.forgetNetworkProfile(name, identity)
+			return nil
+		}
+		return err
+	}
+	m.forgetNetworkProfile(name, identity)
+	return nil
+}
+
+func (m *WgBinManager) forgetNetworkProfile(name string, identity *networkProfileIdentity) {
+	m.mu.Lock()
+	if current := m.profiles[name]; current == identity || (current != nil && strings.EqualFold(current.AdapterGUID, identity.AdapterGUID)) {
+		delete(m.profiles, name)
+	}
 	m.mu.Unlock()
 }
 
@@ -936,7 +1059,12 @@ func (m *WgBinManager) GetStatus(name string) (*Status, error) {
 		if err == nil {
 			for _, iface := range ifaces {
 				if iface == name {
-					return &Status{Name: name, Running: true, WgBin: m.officialBin}, nil
+					wgBin := m.officialBin
+					if cfg, cfgErr := wgconfig.ParseInterfaceConfig(filepath.Join(m.configDir, name+".conf")); cfgErr == nil && strings.TrimSpace(cfg.WgBin) != "" {
+						wgBin = cfg.WgBin
+						m.captureNetworkProfile(name, nil)
+					}
+					return &Status{Name: name, Running: true, WgBin: wgBin}, nil
 				}
 			}
 		}

@@ -20,6 +20,10 @@ type windowsServiceHandler struct {
 	service Runner
 }
 
+type systemShutdownRunner interface {
+	ShutdownForSystem(context.Context) error
+}
+
 func (h *windowsServiceHandler) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 	changes <- svc.Status{State: svc.StartPending}
@@ -34,9 +38,18 @@ func (h *windowsServiceHandler) Execute(args []string, r <-chan svc.ChangeReques
 		switch c.Cmd {
 		case svc.Interrogate:
 			changes <- c.CurrentStatus
-		case svc.Stop, svc.Shutdown:
+		case svc.Stop:
 			changes <- svc.Status{State: svc.StopPending}
 			_ = h.service.Stop(context.Background())
+			changes <- svc.Status{State: svc.Stopped}
+			return false, 0
+		case svc.Shutdown:
+			changes <- svc.Status{State: svc.StopPending}
+			if shutdowner, ok := h.service.(systemShutdownRunner); ok {
+				_ = shutdowner.ShutdownForSystem(context.Background())
+			} else {
+				_ = h.service.Stop(context.Background())
+			}
 			changes <- svc.Status{State: svc.Stopped}
 			return false, 0
 		default:

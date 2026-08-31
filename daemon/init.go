@@ -134,6 +134,13 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 	mgr.SetLogDir(wgBinLogDir(logCfg.LogFile))
 	mgr.SetLogFlush(cfg.Log.WgBinFlush)
 	mgr.SetDiscoverExisting(true)
+	profileResult, profileErr := mgr.ReconcileNetworkProfiles()
+	if profileErr != nil {
+		lg.Warnf("userspace Network Profile 启动清理未完全成功: %v", profileErr)
+	}
+	if profileResult.Marked > 0 || profileResult.Deleted > 0 || profileResult.Invalid > 0 {
+		lg.Infof("userspace Network Profile 启动清理完成 marked=%d active=%d deleted=%d invalid=%d", profileResult.Marked, profileResult.Active, profileResult.Deleted, profileResult.Invalid)
+	}
 	lg.Infof("runtime initialized config_dir=%s official_bin=%s wg_tool=%s wintun=%s", cfg.StartOnBoot.ConfigDir, cfg.WireGuard.OfficialBin, cfg.WireGuard.WGTool, cfg.WireGuard.Wintun)
 	syncLogger(lg, cfg.Log.Flush)
 

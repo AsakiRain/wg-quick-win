@@ -37,6 +37,7 @@ type WgBinInstance struct {
 	exited        chan struct{}
 	exitErr       error
 	stopRequested bool
+	interrupt     func(*os.Process) error
 }
 
 // NewWgBinInstance 创建实例。
@@ -46,6 +47,7 @@ func NewWgBinInstance(interfaceName, binPath string) *WgBinInstance {
 		BinPath:       binPath,
 		ExitChan:      make(chan error, 1),
 		exited:        make(chan struct{}),
+		interrupt:     interruptWgBinProcess,
 	}
 }
 
@@ -75,6 +77,7 @@ func (i *WgBinInstance) Start(ctx context.Context) error {
 	args = append(args, i.InterfaceName)
 
 	cmd := exec.CommandContext(childCtx, resolvedBin, args...)
+	configureWgBinCommand(cmd)
 	cmd.Dir = workDir
 	if len(env) > 0 {
 		cmd.Env = env
@@ -358,6 +361,8 @@ func (i *WgBinInstance) waitLoop() {
 	i.mu.Lock()
 	i.exitErr = err
 	stopRequested := i.stopRequested
+	cancel := i.Cancel
+	i.Cancel = nil
 	i.Process = nil
 	i.cmd = nil
 	if i.UAPIConn != nil {
@@ -369,6 +374,9 @@ func (i *WgBinInstance) waitLoop() {
 		i.logFile = nil
 	}
 	i.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	if stopRequested {
 		err = nil
@@ -414,25 +422,34 @@ func (i *WgBinInstance) Stop(timeout time.Duration) error {
 		timeout = 5 * time.Second
 	}
 	i.stopRequested = true
-	cancel := i.Cancel
 	proc := i.Process
 	exited := i.exited
+	interrupt := i.interrupt
 	i.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	if interrupt == nil {
+		interrupt = interruptWgBinProcess
+	}
+	if proc != nil && interrupt(proc) == nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-exited:
+			return nil
+		case <-timer.C:
+		}
 	}
 
-	select {
-	case <-exited:
-		return nil
-	case <-time.After(timeout):
-		if proc != nil {
-			_ = proc.Kill()
-		}
-		<-exited
-		return nil
+	i.mu.RLock()
+	cancel := i.Cancel
+	i.mu.RUnlock()
+	if cancel != nil {
+		cancel()
+	} else if proc != nil {
+		_ = proc.Kill()
 	}
+	<-exited
+	return nil
 }
 
 // Wait 等待实例退出。

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"net"
@@ -93,9 +94,16 @@ type DNSRecord struct {
 
 // Cache DNS 缓存
 type Cache struct {
-	mu    sync.RWMutex
-	items map[string]*DNSRecord
+	mu    sync.Mutex
+	items map[string]*cacheEntry
+	order *list.List
 	size  int
+}
+
+type cacheEntry struct {
+	host   string
+	record *DNSRecord
+	elem   *list.Element
 }
 
 // NewCache 创建 DNS 缓存
@@ -104,23 +112,26 @@ func NewCache(config CacheConfig) *Cache {
 		config.Size = 1000
 	}
 	return &Cache{
-		items: make(map[string]*DNSRecord),
+		items: make(map[string]*cacheEntry),
+		order: list.New(),
 		size:  config.Size,
 	}
 }
 
 // Get 从缓存获取记录
 func (c *Cache) Get(host string) (*DNSRecord, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	record, ok := c.items[host]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.items[host]
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(record.Expires) {
+	if time.Now().After(entry.record.Expires) {
+		c.removeEntry(entry)
 		return nil, false
 	}
-	return record, true
+	c.order.MoveToFront(entry.elem)
+	return entry.record, true
 }
 
 // Set 设置缓存记录
@@ -128,35 +139,49 @@ func (c *Cache) Set(host string, record *DNSRecord) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 简单的 LRU：如果缓存满了，删除最旧的一个
-	if len(c.items) >= c.size {
-		for k := range c.items {
-			delete(c.items, k)
-			break
+	if entry, ok := c.items[host]; ok {
+		entry.record = record
+		c.order.MoveToFront(entry.elem)
+		return
+	}
+
+	entry := &cacheEntry{host: host, record: record}
+	entry.elem = c.order.PushFront(entry)
+	c.items[host] = entry
+	if len(c.items) > c.size {
+		if oldest := c.order.Back(); oldest != nil {
+			c.removeEntry(oldest.Value.(*cacheEntry))
 		}
 	}
-	c.items[host] = record
 }
 
 // Delete 删除缓存记录
 func (c *Cache) Delete(host string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.items, host)
+	if entry, ok := c.items[host]; ok {
+		c.removeEntry(entry)
+	}
 }
 
 // Clear 清空缓存
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items = make(map[string]*DNSRecord)
+	c.items = make(map[string]*cacheEntry)
+	c.order.Init()
 }
 
 // Stats 返回缓存统计
 func (c *Cache) Stats() (count int, size int) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return len(c.items), c.size
+}
+
+func (c *Cache) removeEntry(entry *cacheEntry) {
+	delete(c.items, entry.host)
+	c.order.Remove(entry.elem)
 }
 
 // NewResolver 根据配置创建解析器

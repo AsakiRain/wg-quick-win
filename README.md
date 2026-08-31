@@ -145,6 +145,14 @@ wg-quick-win.exe down wg0
 
 打包产物会写到 `bin\wg-quick-win-<version>-windows-amd64.zip`。
 
+## Windows Network Profile 清理
+
+普通 userspace WireGuard 程序通过 Wintun 重新创建同名网卡时，Windows 可能分配新的 Adapter GUID，并留下 `wg0 2`、`wg0 3` 之类的历史 Network Profile。为避免这些记录持续累积，wg-quick-win 会给自己管理的 userspace Profile 写入以 `DO_NOT_EDIT:WG_QUICK_WIN_NETPROFILE:` 开头的 `Description` 标记。
+
+接口关闭后，程序只会在 Adapter 已消失且标记完整匹配时，删除对应 Profile GUID 及其精确关联的 Signature。活动接口、官方 NT 后端、无标记 Profile，以及被用户修改过 `Description` 的 Profile 都不会删除；用户修改标记等同于主动退出自动清理。Adapter 销毁较慢时，清理会由服务启动时和运行期间的后台检查继续完成。
+
+`stop_interfaces_on_exit = false` 时，无论收到普通停止、服务重启还是 Windows 关机信号，服务都不会主动关闭或清理接口。服务再次启动后，会按 `wg.exe` 中的接口名和对应配置文件里的 `WgBin` 重新接管仍在线的 userspace 接口，不核对实际进程路径，也不重启它；若服务停止期间接口消失或被重新创建，旧 Profile 会被清理，新 Profile 会重新标记。外部重启没有恢复完整网络配置时，可运行 `wg-quick-win.exe sync <接口名>`。
+
 ## 配置文件
 
 ### WireGuard 后端
@@ -258,7 +266,7 @@ C:\opt\bin\wg-quick-win\logs\<接口名>.log
 - `[start_on_boot].enabled = true` 后，服务会按 `[start_on_boot].interval` 秒定期检查目标接口；接口没运行或被外部关闭时会重新尝试启动，已运行接口会跳过。
 - `[start_on_boot].only_ifaces` 只控制自动启动/保活；`[ddns].only_ifaces` 只控制 DDNS 监控。两者互不影响。
 - DDNS 监控按接口分别定时执行；同一个接口的 `up`、`sync`、`down`、自动保活和 DDNS 更新会串行执行，避免同时改运行中配置。
-- `[service].stop_interfaces_on_exit = true` 时服务停止会关闭接口；设为 `false` 可保留接口运行。这个值由服务进程启动时读取的配置决定，改完配置后需要重启服务才会影响下一次停止/卸载。
+- `[service].stop_interfaces_on_exit = true` 时，普通停服、服务重启和 Windows 关机都会尝试关闭接口；设为 `false` 后，服务收到任何停止信号都不会主动关闭或清理接口，相关工作留到服务下次启动。这个值由服务进程启动时读取，改完配置后需要重启服务才会生效。
 
 ## 排障
 

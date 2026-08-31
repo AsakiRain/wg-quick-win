@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/ipc"
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
+	"github.com/wg-quick-win/wg-quick-win/wireguard"
 )
 
 // Runner 统一抽象可运行组件。
@@ -23,9 +25,10 @@ type BootStarter interface {
 
 // Daemon 协调服务与开机启动逻辑。
 type Daemon struct {
-	service     Runner
-	bootStarter BootStarter
-	bootCancel  context.CancelFunc
+	service                  Runner
+	bootStarter              BootStarter
+	bootCancel               context.CancelFunc
+	stopInterfacesOnShutdown func()
 }
 
 // NewDaemon 创建守护进程协调器。
@@ -83,6 +86,15 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// ShutdownForSystem stops service components and runs the configured shutdown hook.
+func (d *Daemon) ShutdownForSystem(ctx context.Context) error {
+	err := d.Shutdown(ctx)
+	if d != nil && d.stopInterfacesOnShutdown != nil {
+		d.stopInterfacesOnShutdown()
+	}
+	return err
+}
+
 type autoStarter struct {
 	cfg      *wgconfig.GlobalConfig
 	starter  InterfaceStarter
@@ -110,7 +122,11 @@ func BuildDaemon(rt *Runtime) (*Daemon, error) {
 	svc := NewService(component)
 	starter := newLockedStarter(newResolvingStarter(rt.Resolver, rt.WgManager), rt.InterfaceLocks)
 	bs := &autoStarter{cfg: rt.Config, starter: starter, reporter: runtimeAutoStartReporter(rt)}
-	return NewDaemon(svc, bs), nil
+	d := NewDaemon(svc, bs)
+	if rt.WgManager != nil && rt.Config != nil && rt.Config.Service.StopInterfacesOnExit {
+		d.stopInterfacesOnShutdown = rt.WgManager.StopAll
+	}
+	return d, nil
 }
 
 func runtimeAutoStartReporter(rt *Runtime) AutoStartReporter {
@@ -134,6 +150,9 @@ func buildServiceComponent(rt *Runtime) (Component, error) {
 		return nil, fmt.Errorf("runtime config is nil")
 	}
 	var components []Component
+	if rt.WgManager != nil {
+		components = append(components, &networkProfileReaperComponent{rt: rt, interval: 15 * time.Second})
+	}
 	if rt.Config.DDNS.Enabled && rt.Resolver != nil && rt.WgManager != nil {
 		components = append(components, &ddnsServiceComponent{rt: rt})
 	}
@@ -153,6 +172,82 @@ func buildServiceComponent(rt *Runtime) (Component, error) {
 		return components[0], nil
 	default:
 		return componentGroup(components), nil
+	}
+}
+
+type networkProfileReaperComponent struct {
+	rt        *Runtime
+	interval  time.Duration
+	reconcile func() (wireguard.NetworkProfileReconcileResult, error)
+	cancel    context.CancelFunc
+	done      chan struct{}
+	once      sync.Once
+}
+
+func (c *networkProfileReaperComponent) Start(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	reconcile := c.reconcile
+	if reconcile == nil {
+		if c.rt == nil || c.rt.WgManager == nil {
+			return nil
+		}
+		reconcile = c.rt.WgManager.ReconcileNetworkProfiles
+	}
+	interval := c.interval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	reaperCtx, cancel := context.WithCancel(ctx)
+	c.cancel = cancel
+	c.done = make(chan struct{})
+	go func() {
+		defer close(c.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-reaperCtx.Done():
+				return
+			case <-ticker.C:
+				result, err := reconcile()
+				if err != nil {
+					c.logf("userspace Network Profile 定时清理未完全成功: %v", err)
+				}
+				if result.Deleted > 0 {
+					c.logf("userspace Network Profile 定时清理完成 marked=%d active=%d deleted=%d invalid=%d", result.Marked, result.Active, result.Deleted, result.Invalid)
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func (c *networkProfileReaperComponent) Stop(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	c.once.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
+	if c.done == nil {
+		return nil
+	}
+	select {
+	case <-c.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *networkProfileReaperComponent) logf(format string, args ...any) {
+	if c != nil && c.rt != nil && c.rt.Logger != nil {
+		c.rt.Logger.Infof(format, args...)
+		syncLogger(c.rt.Logger, c.rt.LogFlush)
 	}
 }
 
