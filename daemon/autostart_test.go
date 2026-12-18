@@ -193,6 +193,35 @@ func TestStartOnBootMonitorRetriesAcrossTicks(t *testing.T) {
 	}
 }
 
+func TestStartOnBootHonorsManualDownUntilExplicitAllow(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.Enabled = true
+	cfg.StartOnBoot.ConfigDir = dir
+
+	intents := NewAutoStartIntents()
+	intents.Suppress("wg0")
+	st := &fakeStarter{}
+	starter := newAutoStartIntentStarter(st, NewInterfaceLocks(), intents)
+
+	if err := StartOnBoot(cfg, starter); err != nil {
+		t.Fatalf("StartOnBoot failed: %v", err)
+	}
+	if got := st.callCount("wg0"); got != 0 {
+		t.Fatalf("manually stopped interface should remain stopped, got %d starts", got)
+	}
+
+	intents.Allow("wg0")
+	if err := StartOnBoot(cfg, starter); err != nil {
+		t.Fatalf("StartOnBoot after allow failed: %v", err)
+	}
+	if got := st.callCount("wg0"); got != 1 {
+		t.Fatalf("explicit allow should restore automatic start, got %d starts", got)
+	}
+}
+
 func TestStartOnBootWarnsWhenOnlyIfacesEmpty(t *testing.T) {
 	dir := t.TempDir()
 	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))

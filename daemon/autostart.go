@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -200,6 +201,10 @@ func reconcileStartOnBoot(cfg *wgconfig.GlobalConfig, starter InterfaceStarter, 
 
 		reportAutoStart(reporter, "开机启动接口 interface=%s", name)
 		if err := startWithRetry(starter, icfg, 3, 200*time.Millisecond, reporter); err != nil {
+			if errors.Is(err, errAutoStartSuppressed) {
+				reportAutoStart(reporter, "开机启动跳过，接口已被手动停止 interface=%s", name)
+				continue
+			}
 			// 单接口失败不影响其他接口
 			reportAutoStart(reporter, "开机启动接口失败 interface=%s error=%v%s", name, err, opts.failureSuffix)
 			continue
@@ -239,6 +244,9 @@ func startWithRetry(starter InterfaceStarter, cfg *wgconfig.InterfaceConfig, max
 			return nil
 		} else {
 			lastErr = err
+			if errors.Is(err, errAutoStartSuppressed) {
+				return err
+			}
 			reportAutoStart(reporter, "开机启动接口尝试失败 interface=%s attempt=%d/%d error=%v", cfg.Name, i+1, maxRetry, err)
 		}
 		if i < maxRetry-1 {

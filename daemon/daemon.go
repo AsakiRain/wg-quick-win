@@ -115,12 +115,15 @@ func BuildDaemon(rt *Runtime) (*Daemon, error) {
 		return nil, fmt.Errorf("runtime is nil")
 	}
 
+	if rt.AutoStartIntents == nil {
+		rt.AutoStartIntents = NewAutoStartIntents()
+	}
 	component, err := buildServiceComponent(rt)
 	if err != nil {
 		return nil, err
 	}
 	svc := NewService(component)
-	starter := newLockedStarter(newResolvingStarter(rt.Resolver, rt.WgManager), rt.InterfaceLocks)
+	starter := newAutoStartIntentStarter(newResolvingStarter(rt.Resolver, rt.WgManager), rt.InterfaceLocks, rt.AutoStartIntents)
 	bs := &autoStarter{cfg: rt.Config, starter: starter, reporter: runtimeAutoStartReporter(rt)}
 	d := NewDaemon(svc, bs)
 	if rt.WgManager != nil && rt.Config != nil && rt.Config.Service.StopInterfacesOnExit {

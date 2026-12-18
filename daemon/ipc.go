@@ -40,6 +40,7 @@ type IPCHandler struct {
 	resolver resolver.Resolver
 	manager  interfaceManager
 	locks    interfaceOperationLocker
+	intents  *AutoStartIntents
 	logger   *logger.Logger
 	logFlush bool
 }
@@ -55,7 +56,10 @@ func NewIPCHandler(rt *Runtime) (*IPCHandler, error) {
 	if rt.WgManager == nil {
 		return nil, errors.New("wireguard manager is nil")
 	}
-	return &IPCHandler{cfg: rt.Config, resolver: rt.Resolver, manager: rt.WgManager, locks: rt.InterfaceLocks, logger: rt.Logger, logFlush: rt.LogFlush}, nil
+	if rt.AutoStartIntents == nil {
+		rt.AutoStartIntents = NewAutoStartIntents()
+	}
+	return &IPCHandler{cfg: rt.Config, resolver: rt.Resolver, manager: rt.WgManager, locks: rt.InterfaceLocks, intents: rt.AutoStartIntents, logger: rt.Logger, logFlush: rt.LogFlush}, nil
 }
 
 // Handle dispatches one IPC request.
@@ -148,6 +152,9 @@ func (h *IPCHandler) handleUp(ctx context.Context, iface string) (any, error) {
 }
 
 func (h *IPCHandler) handleUpLocked(ctx context.Context, iface string) (any, error) {
+	// An explicit up supersedes a previous manual down, even when this attempt
+	// later fails and the monitor has to retry it.
+	h.intents.Allow(iface)
 	h.progress(ctx, "up: 读取接口配置 interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {
@@ -190,6 +197,7 @@ func (h *IPCHandler) handleDown(ctx context.Context, iface string) error {
 			h.progress(ctx, "down: 停止失败 interface=%s error=%v", iface, err)
 			return err
 		}
+		h.intents.Suppress(iface)
 		h.progress(ctx, "down: 接口已停止 interface=%s", iface)
 		return nil
 	})
@@ -219,6 +227,8 @@ func (h *IPCHandler) handleSync(ctx context.Context, iface string) (any, error) 
 }
 
 func (h *IPCHandler) handleSyncLocked(ctx context.Context, iface string) (any, error) {
+	// sync is also an explicit request to run this interface.
+	h.intents.Allow(iface)
 	h.progress(ctx, "sync: 读取接口配置 interface=%s", iface)
 	cfg, err := h.loadInterface(iface)
 	if err != nil {

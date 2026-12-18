@@ -108,6 +108,41 @@ func TestIPCHandlerUpDownStatus(t *testing.T) {
 	}
 }
 
+func TestIPCHandlerManualIntentLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteIface(t, filepath.Join(dir, "wg0.conf"))
+
+	cfg := wgconfig.DefaultGlobalConfig()
+	cfg.StartOnBoot.ConfigDir = dir
+	manager := &fakeInterfaceManager{statuses: map[string]*wireguard.Status{
+		"wg0": {Name: "wg0", Running: true},
+	}}
+	intents := NewAutoStartIntents()
+	handler := &IPCHandler{cfg: cfg, manager: manager, intents: intents}
+
+	if _, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestDown, Interface: "wg0"}); err != nil {
+		t.Fatalf("down failed: %v", err)
+	}
+	if !intents.IsSuppressed("wg0") {
+		t.Fatal("successful down should suppress automatic start")
+	}
+
+	if _, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestUp, Interface: "wg0"}); err != nil {
+		t.Fatalf("up failed: %v", err)
+	}
+	if intents.IsSuppressed("wg0") {
+		t.Fatal("explicit up should restore automatic start")
+	}
+
+	intents.Suppress("wg0")
+	if _, err := handler.Handle(context.Background(), &ipc.Request{Type: ipc.RequestSync, Interface: "wg0"}); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if intents.IsSuppressed("wg0") {
+		t.Fatal("explicit sync should restore automatic start")
+	}
+}
+
 func TestIPCHandlerUpResolvesDomainEndpointBeforeStart(t *testing.T) {
 	dir := t.TempDir()
 	mustWriteDomainIface(t, filepath.Join(dir, "wg0.conf"), "peer.example.com")

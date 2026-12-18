@@ -16,14 +16,15 @@ import (
 
 // Runtime 持有服务运行期依赖。
 type Runtime struct {
-	Config         *wgconfig.GlobalConfig
-	Logger         *logger.Logger
-	LogFlush       bool
-	WgManager      *wireguard.WgBinManager
-	InterfaceLocks *InterfaceLocks
-	Resolver       resolver.Resolver
-	ConfigPath     string
-	NewIPCListener func() (net.Listener, error)
+	Config           *wgconfig.GlobalConfig
+	Logger           *logger.Logger
+	LogFlush         bool
+	WgManager        *wireguard.WgBinManager
+	InterfaceLocks   *InterfaceLocks
+	AutoStartIntents *AutoStartIntents
+	Resolver         resolver.Resolver
+	ConfigPath       string
+	NewIPCListener   func() (net.Listener, error)
 }
 
 // RuntimeOptions 控制运行时初始化中不应来自普通配置文件的选项。
@@ -145,13 +146,14 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 	syncLogger(lg, cfg.Log.Flush)
 
 	return &Runtime{
-		Config:         cfg,
-		Logger:         lg,
-		LogFlush:       cfg.Log.Flush,
-		WgManager:      mgr,
-		InterfaceLocks: NewInterfaceLocks(),
-		Resolver:       res,
-		ConfigPath:     configPath,
+		Config:           cfg,
+		Logger:           lg,
+		LogFlush:         cfg.Log.Flush,
+		WgManager:        mgr,
+		InterfaceLocks:   NewInterfaceLocks(),
+		AutoStartIntents: NewAutoStartIntents(),
+		Resolver:         res,
+		ConfigPath:       configPath,
 		NewIPCListener: func() (net.Listener, error) {
 			return ipc.ListenNamedPipeWithOptions("", opts.AllowInteractiveIPC)
 		},
