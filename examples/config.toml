@@ -10,7 +10,7 @@ wgbin_flush = false
 [start_on_boot]
 enabled = false
 config_dir = "C:\\opt\\bin\\wg-quick-win\\interfaces"
-interval = 60
+interval_s = 60
 # only_ifaces here controls boot startup only. If enabled=true and this list is
 # empty, every interface in config_dir is kept running unless skip_ifaces excludes it.
 skip_ifaces = []
@@ -18,8 +18,8 @@ only_ifaces = []
 
 [ddns]
 enabled = true
-interval = 60
-handshake_max = 150
+interval_s = 60
+handshake_max_s = 150
 # only_ifaces here controls DDNS monitoring only; it does not limit boot startup.
 skip_ifaces = []
 only_ifaces = []
@@ -34,34 +34,34 @@ enabled = false
 address = "127.0.0.1:1080"
 # username = ""
 # password = ""
-timeout = 10
+timeout_s = 10
 
 [enhanced_dns.http]
 enabled = false
 address = "http://127.0.0.1:7890"
 # username = ""
 # password = ""
-timeout = 10
+timeout_s = 10
 
 [enhanced_dns.dot]
 enabled = false
 servers = ["dns.google:853", "cloudflare-dns.com:853"]
-timeout = 10
+timeout_s = 10
 
 [enhanced_dns.doh]
 enabled = true
 endpoints = ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"]
-timeout = 10
+timeout_s = 10
 user_agent = "wg-quick-win/1.0"
 
 [enhanced_dns.cache]
 enabled = true
-# 是否缓存 NXDOMAIN / NODATA（60 秒）。网络错误始终允许重试。
-cache_negative = false
 max_entries = 1000
-default_ttl = 300
-max_ttl = 3600
-min_ttl = 60
+# 成功解析的本地缓存时间（秒），忽略上游 TTL。
+ttl_s = 300
+# 启用后只缓存 NXDOMAIN / NODATA 等明确的否定答复，网络错误始终允许重试。
+cache_negative = false
+negative_ttl_s = 60
 
 [wireguard]
 MTU = 1420

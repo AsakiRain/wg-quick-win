@@ -226,9 +226,13 @@ default_resolver = "system" # options: system, doh, dot
 [enhanced_dns.cache]
 enabled = true
 cache_negative = false
+ttl_s = 300
+negative_ttl_s = 60
 ```
 
-By default, only successful lookups are cached. Set `cache_negative` to `true` to cache missing names (NXDOMAIN) and missing address records (NODATA) for 60 seconds. EOF, timeouts and SERVFAIL always allow a retry on the next lookup.
+Time settings in `config.toml` use integer seconds and the `_s` suffix. Boot and DDNS checks use `interval_s`, the DDNS handshake threshold uses `handshake_max_s`, and proxies, DoH and DoT use `timeout_s`. **Rename legacy time keys before upgrading. Old keys are ignored and defaults apply.** WireGuard interface files retain the standard `PersistentKeepalive` field in seconds.
+
+Successful lookups use the local `ttl_s` regardless of upstream TTL. The old `default_ttl` maps to `ttl_s`. The resolver ignores `min_ttl` and `max_ttl`. Only when `cache_negative` is enabled are NXDOMAIN and NODATA cached for `negative_ttl_s` seconds. EOF, timeouts and SERVFAIL always allow a retry on the next lookup.
 
 `socks5` and `http` are not resolver names and must not be used as `default_resolver`. They are transport proxies used only when `default_resolver = "doh"` or `"dot"`; SOCKS5 takes priority if both are enabled.
 
@@ -268,7 +272,7 @@ C:\opt\bin\wg-quick-win\logs\<interface>.log
 ### Notes
 
 - **`only_ifaces` takes priority over `skip_ifaces`.**
-- When `[start_on_boot].enabled = true`, the service checks target interfaces every `[start_on_boot].interval` seconds. If an interface is not running or was stopped externally, the service tries to start it again; already running interfaces are skipped. A successful `wg-quick-win down <interface>` suppresses this automatic restart until an explicit `up`/`sync` or a service restart.
+- When `[start_on_boot].enabled = true`, the service checks target interfaces every `[start_on_boot].interval_s` seconds. If an interface is not running or was stopped externally, the service tries to start it again; already running interfaces are skipped. A successful `wg-quick-win down <interface>` suppresses this automatic restart until an explicit `up`/`sync` or a service restart.
 - `[start_on_boot].only_ifaces` only controls automatic startup/keepalive; `[ddns].only_ifaces` only controls DDNS monitoring. They do not affect each other.
 - DDNS monitoring runs on a separate timer per interface. For the same interface, `up`, `sync`, `down`, automatic keepalive, and DDNS updates are serialized so they do not modify runtime config at the same time.
 - With `[service].stop_interfaces_on_exit = true`, an ordinary stop, service restart, or Windows shutdown attempts to close interfaces. With `false`, no service stop signal actively closes or cleans interfaces; that work is deferred until the next service start. The value is read when the service starts, so restart the service after changing it.

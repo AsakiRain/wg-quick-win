@@ -37,53 +37,52 @@ type ResolverConfig struct {
 
 // SystemConfig 系统 DNS 配置
 type SystemConfig struct {
-	Timeout time.Duration `toml:"timeout"`
+	Timeout time.Duration
 }
 
 // SOCKS5Config SOCKS5 代理配置
 type SOCKS5Config struct {
-	Enabled  bool          `toml:"enabled"`
-	Address  string        `toml:"address"`
-	Username string        `toml:"username"`
-	Password string        `toml:"password"`
-	Timeout  time.Duration `toml:"timeout"`
+	Enabled  bool   `toml:"enabled"`
+	Address  string `toml:"address"`
+	Username string `toml:"username"`
+	Password string `toml:"password"`
+	Timeout  time.Duration
 }
 
 // HTTPConfig HTTP 代理配置
 type HTTPConfig struct {
-	Enabled  bool          `toml:"enabled"`
-	Address  string        `toml:"address"`
-	Username string        `toml:"username"`
-	Password string        `toml:"password"`
-	Timeout  time.Duration `toml:"timeout"`
+	Enabled  bool   `toml:"enabled"`
+	Address  string `toml:"address"`
+	Username string `toml:"username"`
+	Password string `toml:"password"`
+	Timeout  time.Duration
 }
 
 // DoTConfig DNS over TLS 配置
 type DoTConfig struct {
-	Enabled    bool          `toml:"enabled"`
-	Servers    []string      `toml:"servers"`
-	Timeout    time.Duration `toml:"timeout"`
-	Insecure   bool          `toml:"insecure"`
-	ServerName string        `toml:"server_name"`
+	Enabled    bool     `toml:"enabled"`
+	Servers    []string `toml:"servers"`
+	Timeout    time.Duration
+	Insecure   bool   `toml:"insecure"`
+	ServerName string `toml:"server_name"`
 }
 
 // DoHConfig DNS over HTTPS 配置
 type DoHConfig struct {
-	Enabled   bool          `toml:"enabled"`
-	Endpoints []string      `toml:"endpoints"`
-	Timeout   time.Duration `toml:"timeout"`
-	Insecure  bool          `toml:"insecure"`
-	UserAgent string        `toml:"user_agent"`
+	Enabled   bool     `toml:"enabled"`
+	Endpoints []string `toml:"endpoints"`
+	Timeout   time.Duration
+	Insecure  bool   `toml:"insecure"`
+	UserAgent string `toml:"user_agent"`
 }
 
 // CacheConfig DNS 缓存配置
 type CacheConfig struct {
-	CacheNegative bool          `toml:"cache_negative"`
-	Enabled       bool          `toml:"enabled"`
-	Size          int           `toml:"size"`
-	DefaultTTL    time.Duration `toml:"default_ttl"`
-	MaxTTL        time.Duration `toml:"max_ttl"`
-	NegativeTTL   time.Duration `toml:"negative_ttl"`
+	CacheNegative bool `toml:"cache_negative"`
+	Enabled       bool `toml:"enabled"`
+	Size          int  `toml:"size"`
+	TTL           time.Duration
+	NegativeTTL   time.Duration
 }
 
 // DNSRecord 缓存的 DNS 记录

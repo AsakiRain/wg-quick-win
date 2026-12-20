@@ -153,9 +153,9 @@ func TestCachingResolver(t *testing.T) {
 	}
 
 	config := CacheConfig{
-		Enabled:    true,
-		Size:       100,
-		DefaultTTL: 5 * time.Minute,
+		Enabled: true,
+		Size:    100,
+		TTL:     5 * time.Minute,
 	}
 
 	resolver := NewCachingResolver(mockBase, config)
@@ -181,6 +181,28 @@ func TestCachingResolver(t *testing.T) {
 	count, _ := resolver.CacheStats()
 	if count != 1 {
 		t.Errorf("缓存应该有 1 条记录，得到 %d", count)
+	}
+}
+
+func TestLocalCacheTTLs(t *testing.T) {
+	base := &mockResolver{resolveFunc: func(_ context.Context, host string) ([]net.IP, error) {
+		if host == "missing.example" {
+			return nil, errNXDomain
+		}
+		return []net.IP{net.IPv4(192, 0, 2, 1)}, nil
+	}}
+	r := NewCachingResolver(base, CacheConfig{TTL: 2 * time.Hour, CacheNegative: true, NegativeTTL: 7 * time.Second})
+	for host, want := range map[string]time.Duration{"ok.example": 2 * time.Hour, "missing.example": 7 * time.Second} {
+		start := time.Now()
+		r.Resolve(t.Context(), host)
+		end := time.Now()
+		record, ok := r.cache.Get(host)
+		if !ok {
+			t.Fatalf("missing cache record for %s", host)
+		}
+		if record.Expires.Before(start.Add(want)) || record.Expires.After(end.Add(want)) {
+			t.Fatalf("%s expires after %v, want %v", host, record.Expires.Sub(start), want)
+		}
 	}
 }
 
@@ -287,9 +309,9 @@ func TestCachingResolverInvalidate(t *testing.T) {
 	}
 
 	config := CacheConfig{
-		Enabled:    true,
-		Size:       100,
-		DefaultTTL: 5 * time.Minute,
+		Enabled: true,
+		Size:    100,
+		TTL:     5 * time.Minute,
 	}
 
 	resolver := NewCachingResolver(mockBase, config)

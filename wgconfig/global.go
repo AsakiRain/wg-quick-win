@@ -63,7 +63,7 @@ type AutoStartConfig struct {
 	Enabled bool `toml:"enabled"`
 
 	// Interval 健康检查间隔（秒）
-	Interval int `toml:"interval"`
+	Interval int `toml:"interval_s"`
 
 	// SkipIfaces 跳过自动启动的接口
 	SkipIfaces []string `toml:"skip_ifaces"`
@@ -78,8 +78,8 @@ type AutoStartConfig struct {
 // rawDDNSConfig 原始 DDNS 配置（用于 TOML 解析）
 type rawDDNSConfig struct {
 	Enabled      bool     `toml:"enabled"`
-	Interval     int      `toml:"interval"`
-	HandshakeMax int      `toml:"handshake_max"`
+	Interval     int      `toml:"interval_s"`
+	HandshakeMax int      `toml:"handshake_max_s"`
 	SkipIfaces   []string `toml:"skip_ifaces"`
 	OnlyIfaces   []string `toml:"only_ifaces"`
 }
@@ -102,41 +102,31 @@ type DDNSConfig struct {
 	OnlyIfaces []string
 }
 
-// UnmarshalTOML 实现 toml.Unmarshaler 接口
-func (c *DDNSConfig) UnmarshalTOML(data interface{}) error {
-	raw, ok := data.(map[string]interface{})
-	if !ok {
-		return nil
-	}
+// configFile 统一以整数秒读写 DDNS，避免把 time.Duration 存成纳秒或字符串。
+type configFile struct {
+	Service     *ServiceConfig   `toml:"service"`
+	Log         *LogConfig       `toml:"log"`
+	StartOnBoot *AutoStartConfig `toml:"start_on_boot"`
+	DDNS        rawDDNSConfig    `toml:"ddns"`
+	EnhancedDNS *DNSConfig       `toml:"enhanced_dns"`
+	WireGuard   *WireGuardConfig `toml:"wireguard"`
+}
 
-	if v, ok := raw["enabled"].(bool); ok {
-		c.Enabled = v
+func (c *GlobalConfig) fileConfig() configFile {
+	return configFile{
+		Service:     &c.Service,
+		Log:         &c.Log,
+		StartOnBoot: &c.StartOnBoot,
+		EnhancedDNS: &c.EnhancedDNS,
+		WireGuard:   &c.WireGuard,
+		DDNS: rawDDNSConfig{
+			Enabled:      c.DDNS.Enabled,
+			Interval:     int(c.DDNS.Interval / time.Second),
+			HandshakeMax: int(c.DDNS.HandshakeMax / time.Second),
+			SkipIfaces:   c.DDNS.SkipIfaces,
+			OnlyIfaces:   c.DDNS.OnlyIfaces,
+		},
 	}
-	if v, ok := raw["interval"].(int64); ok {
-		c.Interval = time.Duration(v) * time.Second
-	} else if v, ok := raw["interval"].(int); ok {
-		c.Interval = time.Duration(v) * time.Second
-	}
-	if v, ok := raw["handshake_max"].(int64); ok {
-		c.HandshakeMax = time.Duration(v) * time.Second
-	} else if v, ok := raw["handshake_max"].(int); ok {
-		c.HandshakeMax = time.Duration(v) * time.Second
-	}
-	if v, ok := raw["skip_ifaces"].([]interface{}); ok {
-		for _, item := range v {
-			if s, ok := item.(string); ok {
-				c.SkipIfaces = append(c.SkipIfaces, s)
-			}
-		}
-	}
-	if v, ok := raw["only_ifaces"].([]interface{}); ok {
-		for _, item := range v {
-			if s, ok := item.(string); ok {
-				c.OnlyIfaces = append(c.OnlyIfaces, s)
-			}
-		}
-	}
-	return nil
 }
 
 // DNSConfig 增强 DNS 配置
@@ -175,7 +165,7 @@ type SOCKS5Config struct {
 	Password string `toml:"password"`
 
 	// Timeout 超时时间（秒）
-	Timeout int `toml:"timeout"`
+	Timeout int `toml:"timeout_s"`
 }
 
 // HTTPConfig HTTP 代理配置
@@ -193,7 +183,7 @@ type HTTPConfig struct {
 	Password string `toml:"password"`
 
 	// Timeout 超时时间（秒）
-	Timeout int `toml:"timeout"`
+	Timeout int `toml:"timeout_s"`
 }
 
 // DoTConfig DoT 配置
@@ -211,7 +201,7 @@ type DoTConfig struct {
 	ServerName string `toml:"server_name"`
 
 	// Timeout 超时时间（秒）
-	Timeout int `toml:"timeout"`
+	Timeout int `toml:"timeout_s"`
 }
 
 // DoHConfig DoH 配置
@@ -223,7 +213,7 @@ type DoHConfig struct {
 	Endpoints []string `toml:"endpoints"`
 
 	// Timeout 超时时间（秒）
-	Timeout int `toml:"timeout"`
+	Timeout int `toml:"timeout_s"`
 
 	// UserAgent User-Agent
 	UserAgent string `toml:"user_agent"`
@@ -238,14 +228,8 @@ type CacheConfig struct {
 	// MaxEntries 最大缓存条目数
 	MaxEntries int `toml:"max_entries"`
 
-	// DefaultTTL 默认 TTL（秒）
-	DefaultTTL int `toml:"default_ttl"`
-
-	// MaxTTL 最大 TTL（秒）
-	MaxTTL int `toml:"max_ttl"`
-
-	// MinTTL 最小 TTL（秒）
-	MinTTL int `toml:"min_ttl"`
+	TTL         int `toml:"ttl_s"`
+	NegativeTTL int `toml:"negative_ttl_s"`
 }
 
 // WireGuardConfig WireGuard 默认配置
@@ -314,11 +298,10 @@ func DefaultGlobalConfig() *GlobalConfig {
 				},
 			},
 			Cache: CacheConfig{
-				Enabled:    true,
-				MaxEntries: 1000,
-				DefaultTTL: 300,
-				MaxTTL:     3600,
-				MinTTL:     60,
+				Enabled:     true,
+				MaxEntries:  1000,
+				TTL:         300,
+				NegativeTTL: 60,
 			},
 		},
 		WireGuard: WireGuardConfig{
@@ -342,8 +325,16 @@ func ParseGlobalConfig(path string) (*GlobalConfig, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	if err := toml.Unmarshal(data, cfg); err != nil {
+	file := cfg.fileConfig()
+	if err := toml.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+	cfg.DDNS = DDNSConfig{
+		Enabled:      file.DDNS.Enabled,
+		Interval:     time.Duration(file.DDNS.Interval) * time.Second,
+		HandshakeMax: time.Duration(file.DDNS.HandshakeMax) * time.Second,
+		OnlyIfaces:   file.DDNS.OnlyIfaces,
+		SkipIfaces:   file.DDNS.SkipIfaces,
 	}
 
 	// 后处理：设置默认值
@@ -368,7 +359,7 @@ func SaveGlobalConfig(path string, cfg *GlobalConfig) error {
 	defer file.Close()
 
 	encoder := toml.NewEncoder(file)
-	return encoder.Encode(cfg)
+	return encoder.Encode(cfg.fileConfig())
 }
 
 // getDefaultConfigDir 获取默认配置目录

@@ -4,9 +4,26 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/wg-quick-win/wg-quick-win/wgconfig"
 )
+
+func TestDNSCacheTTLSeconds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := "[enhanced_dns.cache]\nenabled=true\nttl_s=60\nnegative_ttl_s=20\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := wgconfig.ParseGlobalConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := dnsCacheConfig(cfg.EnhancedDNS.Cache)
+	if !got.Enabled || got.TTL != time.Minute || got.NegativeTTL != 20*time.Second {
+		t.Fatalf("unexpected cache config: %+v", got)
+	}
+}
 
 func TestInitWithConfig(t *testing.T) {
 	gcfg := defaultTestGlobalConfig()
@@ -24,7 +41,7 @@ func TestInitWithConfig(t *testing.T) {
 func TestInitFromConfigPath(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "wg-quick-win.conf")
-	content := "[log]\nlevel=\"info\"\n[start_on_boot]\nenabled=false\n[ddns]\nenabled=true\ninterval=60\nhandshake_max=150\n[enhanced_dns]\ndefault_resolver=\"system\"\n[wireguard]\nofficial_bin=\"wg.exe\"\n"
+	content := "[log]\nlevel=\"info\"\n[start_on_boot]\nenabled=false\n[ddns]\nenabled=true\ninterval_s=60\nhandshake_max_s=150\n[enhanced_dns]\ndefault_resolver=\"system\"\n[wireguard]\nofficial_bin=\"wg.exe\"\n"
 	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
 		t.Fatalf("write config failed: %v", err)
 	}

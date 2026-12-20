@@ -11,22 +11,16 @@ import (
 type CachingResolver struct {
 	base          Resolver
 	cache         *Cache
-	defaultTTL    time.Duration
-	maxTTL        time.Duration
+	positiveTTL   time.Duration
 	cacheNegative bool
 	negativeTTL   time.Duration
 }
 
 // NewCachingResolver 创建带缓存的 DNS 解析器
 func NewCachingResolver(base Resolver, config CacheConfig) *CachingResolver {
-	defaultTTL := config.DefaultTTL
+	defaultTTL := config.TTL
 	if defaultTTL <= 0 {
 		defaultTTL = 5 * time.Minute
-	}
-
-	maxTTL := config.MaxTTL
-	if maxTTL <= 0 {
-		maxTTL = 1 * time.Hour
 	}
 
 	negativeTTL := config.NegativeTTL
@@ -37,8 +31,7 @@ func NewCachingResolver(base Resolver, config CacheConfig) *CachingResolver {
 	return &CachingResolver{
 		base:          base,
 		cache:         NewCache(config),
-		defaultTTL:    defaultTTL,
-		maxTTL:        maxTTL,
+		positiveTTL:   defaultTTL,
 		cacheNegative: config.CacheNegative,
 		negativeTTL:   negativeTTL,
 	}
@@ -83,16 +76,10 @@ func (r *CachingResolver) Resolve(ctx context.Context, host string) ([]net.IP, e
 		return nil, nil
 	}
 
-	// 计算 TTL
-	ttl := r.defaultTTL
-	if ttl > r.maxTTL {
-		ttl = r.maxTTL
-	}
-
 	// 缓存结果
 	r.cache.Set(host, &DNSRecord{
 		IPs:     ips,
-		Expires: now.Add(ttl),
+		Expires: now.Add(r.positiveTTL),
 	})
 
 	return ips, nil

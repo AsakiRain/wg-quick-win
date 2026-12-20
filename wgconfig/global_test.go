@@ -3,6 +3,7 @@ package wgconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,15 +73,15 @@ stop_interfaces_on_exit = false
 
 [start_on_boot]
 enabled = true
-interval = 30
+interval_s = 30
 skip_ifaces = ["wg-test"]
 only_ifaces = ["wg-home", "wg-work"]
 config_dir = "C:\\ProgramData\\wg-quick-win\\interfaces"
 
 [ddns]
 enabled = true
-interval = 120
-handshake_max = 200
+interval_s = 120
+handshake_max_s = 200
 skip_ifaces = ["wg-static"]
 only_ifaces = ["wg-dynamic"]
 
@@ -90,7 +91,7 @@ default_resolver = "doh"
 [enhanced_dns.doh]
 enabled = true
 endpoints = ["https://dns.google/dns-query"]
-timeout = 15
+timeout_s = 15
 
 [wireguard]
 MTU = 1500
@@ -216,8 +217,11 @@ func TestSaveGlobalConfig(t *testing.T) {
 
 	cfg := DefaultGlobalConfig()
 	cfg.Log.Level = "warn"
-	// 注意：TOML 保存 Duration 为秒数，读取时也是秒数
-	// 90 秒 = 1 分 30 秒，保存后读取仍然是 90 秒
+	cfg.DDNS.Interval = 93 * time.Second
+	cfg.DDNS.HandshakeMax = 211 * time.Second
+	cfg.DDNS.OnlyIfaces = []string{"wg1"}
+	cfg.EnhancedDNS.Cache.TTL = 45
+	cfg.EnhancedDNS.Cache.NegativeTTL = 13
 
 	err := SaveGlobalConfig(configFile, cfg)
 	if err != nil {
@@ -238,9 +242,48 @@ func TestSaveGlobalConfig(t *testing.T) {
 	if cfg2.Log.Level != "warn" {
 		t.Errorf("Saved Log.Level = %v, want warn", cfg2.Log.Level)
 	}
-	// 验证 DDNS 配置被保存（默认值是 60 秒）
-	if cfg2.DDNS.Interval < 60*time.Second {
-		t.Errorf("Saved DDNS.Interval = %v, should be at least 60s", cfg2.DDNS.Interval)
+	if cfg2.DDNS.Interval != cfg.DDNS.Interval || cfg2.DDNS.HandshakeMax != cfg.DDNS.HandshakeMax ||
+		len(cfg2.DDNS.OnlyIfaces) != 1 || cfg2.DDNS.OnlyIfaces[0] != "wg1" || cfg2.EnhancedDNS.Cache != cfg.EnhancedDNS.Cache {
+		t.Fatalf("round trip changed DDNS or cache settings: %+v %+v", cfg2.DDNS, cfg2.EnhancedDNS.Cache)
+	}
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"interval_s = 93", "handshake_max_s = 211", "timeout_s = 10", "ttl_s = 45", "negative_ttl_s = 13"} {
+		if !strings.Contains(string(data), key) {
+			t.Errorf("missing %s", key)
+		}
+	}
+}
+
+func TestOldTimeKeysAreIgnored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := `[start_on_boot]
+interval=11
+[ddns]
+interval=12
+handshake_max=13
+[enhanced_dns.doh]
+timeout=16
+[enhanced_dns.cache]
+default_ttl=18
+min_ttl=50
+max_ttl=100
+negative_ttl=14
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseGlobalConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultGlobalConfig()
+	if cfg.StartOnBoot.Interval != want.StartOnBoot.Interval || cfg.DDNS.Interval != want.DDNS.Interval ||
+		cfg.DDNS.HandshakeMax != want.DDNS.HandshakeMax || cfg.EnhancedDNS.DoH.Timeout != want.EnhancedDNS.DoH.Timeout ||
+		cfg.EnhancedDNS.Cache != want.EnhancedDNS.Cache {
+		t.Fatal("legacy time keys changed defaults")
 	}
 }
 

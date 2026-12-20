@@ -113,11 +113,7 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 			Timeout:   secondsDuration(cfg.EnhancedDNS.DoH.Timeout),
 			UserAgent: cfg.EnhancedDNS.DoH.UserAgent,
 		},
-		Cache: resolver.CacheConfig{
-			Enabled:       cfg.EnhancedDNS.Cache.Enabled,
-			Size:          cfg.EnhancedDNS.Cache.MaxEntries,
-			CacheNegative: cfg.EnhancedDNS.Cache.CacheNegative,
-		},
+		Cache: dnsCacheConfig(cfg.EnhancedDNS.Cache),
 	}
 
 	res, err := resolver.NewResolver(resCfg)
@@ -159,6 +155,16 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 			return ipc.ListenNamedPipeWithOptions("", opts.AllowInteractiveIPC)
 		},
 	}, nil
+}
+
+func dnsCacheConfig(cfg wgconfig.CacheConfig) resolver.CacheConfig {
+	return resolver.CacheConfig{
+		Enabled:       cfg.Enabled,
+		Size:          cfg.MaxEntries,
+		CacheNegative: cfg.CacheNegative,
+		TTL:           secondsDuration(cfg.TTL),
+		NegativeTTL:   secondsDuration(cfg.NegativeTTL),
+	}
 }
 
 func secondsDuration(seconds int) time.Duration {

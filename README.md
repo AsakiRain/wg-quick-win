@@ -227,9 +227,13 @@ default_resolver = "system" # 可选：system, doh, dot
 [enhanced_dns.cache]
 enabled = true
 cache_negative = false
+ttl_s = 300
+negative_ttl_s = 60
 ```
 
-默认只缓存成功的解析结果。将 `cache_negative` 设为 `true` 后，域名不存在（NXDOMAIN）或没有对应地址记录（NODATA）的结果会缓存 60 秒。EOF、超时和 SERVFAIL 始终允许下次查询重试。
+`config.toml` 的时间项统一以 `_s` 结尾，值为整数秒。开机检查和 DDNS 检查使用 `interval_s`，DDNS 握手阈值使用 `handshake_max_s`，代理、DoH 和 DoT 超时使用 `timeout_s`。**升级前请迁移旧键，未改名的时间项将被忽略并使用默认值。**WireGuard 接口配置沿用标准字段 `PersistentKeepalive`（秒）。
+
+成功解析后按本地 `ttl_s` 缓存，忽略上游 TTL。旧版 `default_ttl` 对应 `ttl_s`，`min_ttl` 和 `max_ttl` 不再使用。仅当 `cache_negative` 开启时，NXDOMAIN 和 NODATA 才按 `negative_ttl_s` 缓存。EOF、超时和 SERVFAIL 始终允许下次查询重试。
 
 `socks5` 和 `http` 不是 resolver 名称，不能填到 `default_resolver`。它们只在 `default_resolver = "doh"` 或 `"dot"` 时作为传输代理使用；两者同时启用时优先使用 SOCKS5。
 
@@ -269,7 +273,7 @@ C:\opt\bin\wg-quick-win\logs\<接口名>.log
 ### 其他
 
 - **`only_ifaces` 优先级高于 `skip_ifaces`。**
-- `[start_on_boot].enabled = true` 后，服务会按 `[start_on_boot].interval` 秒定期检查目标接口；接口没运行或被外部关闭时会重新尝试启动，已运行接口会跳过。成功执行 `wg-quick-win down <接口名>` 后，本次服务运行期间会抑制该接口的自动拉起，直到显式执行 `up`/`sync` 或重启服务。
+- `[start_on_boot].enabled = true` 后，服务会按 `[start_on_boot].interval_s` 秒定期检查目标接口；接口没运行或被外部关闭时会重新尝试启动，已运行接口会跳过。成功执行 `wg-quick-win down <接口名>` 后，本次服务运行期间会抑制该接口的自动拉起，直到显式执行 `up`/`sync` 或重启服务。
 - `[start_on_boot].only_ifaces` 只控制自动启动/保活；`[ddns].only_ifaces` 只控制 DDNS 监控。两者互不影响。
 - DDNS 监控按接口分别定时执行；同一个接口的 `up`、`sync`、`down`、自动保活和 DDNS 更新会串行执行，避免同时改运行中配置。
 - `[service].stop_interfaces_on_exit = true` 时，普通停服、服务重启和 Windows 关机都会尝试关闭接口；设为 `false` 后，服务收到任何停止信号都不会主动关闭或清理接口，相关工作留到服务下次启动。这个值由服务进程启动时读取，改完配置后需要重启服务才会生效。
