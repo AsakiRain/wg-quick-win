@@ -114,8 +114,9 @@ func InitWithConfigWithOptions(configPath string, cfg *wgconfig.GlobalConfig, op
 			UserAgent: cfg.EnhancedDNS.DoH.UserAgent,
 		},
 		Cache: resolver.CacheConfig{
-			Enabled: cfg.EnhancedDNS.Cache.Enabled,
-			Size:    cfg.EnhancedDNS.Cache.MaxEntries,
+			Enabled:       cfg.EnhancedDNS.Cache.Enabled,
+			Size:          cfg.EnhancedDNS.Cache.MaxEntries,
+			CacheNegative: cfg.EnhancedDNS.Cache.CacheNegative,
 		},
 	}
 

@@ -222,7 +222,13 @@ Select the DNS resolver with `[enhanced_dns].default_resolver`:
 ```toml
 [enhanced_dns]
 default_resolver = "system" # options: system, doh, dot
+
+[enhanced_dns.cache]
+enabled = true
+cache_negative = false
 ```
+
+By default, only successful lookups are cached. Set `cache_negative` to `true` to cache missing names (NXDOMAIN) and missing address records (NODATA) for 60 seconds. EOF, timeouts and SERVFAIL always allow a retry on the next lookup.
 
 `socks5` and `http` are not resolver names and must not be used as `default_resolver`. They are transport proxies used only when `default_resolver = "doh"` or `"dot"`; SOCKS5 takes priority if both are enabled.
 

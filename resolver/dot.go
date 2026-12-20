@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // DoTResolver DNS over TLS 解析器
@@ -82,7 +86,7 @@ func (r *DoTResolver) Resolve(ctx context.Context, host string) ([]net.IP, error
 		if err == nil {
 			return ips, nil
 		}
-		lastErr = err
+		lastErr = lookupFailure(lastErr, err)
 	}
 
 	if lastErr != nil {
@@ -96,7 +100,7 @@ func (r *DoTResolver) resolveAllWithServer(ctx context.Context, host, server str
 	for _, qtype := range []uint16{dnsTypeA, dnsTypeAAAA} {
 		ips, err := r.resolveWithServer(ctx, host, server, qtype)
 		if err != nil {
-			lastErr = err
+			lastErr = lookupFailure(lastErr, err)
 			continue
 		}
 		return ips, nil
@@ -166,7 +170,7 @@ func (r *DoTResolver) resolveWithServer(ctx context.Context, host, server string
 	}
 
 	// 解析 DNS 响应
-	return parseDNSResponse(resp)
+	return parseDNSResponse(resp, host, qtype)
 }
 
 func getServerName(server string) string {
@@ -239,89 +243,64 @@ func split(s string, sep byte) []string {
 	return result
 }
 
-// parseDNSResponse 解析 DNS 响应
-func parseDNSResponse(resp []byte) ([]net.IP, error) {
-	if len(resp) < 12 {
-		return nil, fmt.Errorf("DNS 响应太短")
+var (
+	errNXDomain = errors.New("NXDOMAIN")
+	errNoData   = errors.New("NODATA")
+)
+
+// A、AAAA 和多个上游全部失败时，保留临时故障，避免后续否定答复阻止重试。
+func lookupFailure(previous, current error) error {
+	if previous == nil || (current != errNXDomain && current != errNoData) {
+		return current
 	}
-
-	// 检查响应码
-	flags := binary.BigEndian.Uint16(resp[2:4])
-	rcode := flags & 0x000F
-	if rcode != 0 {
-		return nil, fmt.Errorf("DNS 错误码：%d", rcode)
+	if previous == errNXDomain && current == errNoData {
+		return errNoData
 	}
+	return previous
+}
 
-	// 获取答案数量
-	ancount := binary.BigEndian.Uint16(resp[6:8])
-	if ancount == 0 {
-		return nil, fmt.Errorf("无 DNS 答案")
+func parseDNSResponse(resp []byte, host string, qtype uint16) ([]net.IP, error) {
+	var msg dnsmessage.Message
+	if err := msg.Unpack(resp); err != nil {
+		return nil, fmt.Errorf("解析 DNS 响应失败: %w", err)
 	}
-
-	// 跳过头部
-	offset := 12
-
-	// 跳过问题部分
-	for offset < len(resp) && resp[offset] != 0 {
-		labelLen := int(resp[offset])
-		offset += labelLen + 1
+	if !msg.Response || msg.Truncated || msg.OpCode != 0 || len(msg.Questions) != 1 {
+		return nil, fmt.Errorf("无效或截断的 DNS 响应")
 	}
-	offset += 5 // 跳过结束符、类型和类
-
-	// 解析答案
+	q := msg.Questions[0]
+	if q.Class != dnsmessage.ClassINET || uint16(q.Type) != qtype ||
+		!strings.EqualFold(q.Name.String(), strings.TrimSuffix(host, ".")+".") {
+		return nil, fmt.Errorf("DNS 响应与查询不匹配")
+	}
+	switch msg.RCode {
+	case dnsmessage.RCodeNameError:
+		return nil, errNXDomain
+	case dnsmessage.RCodeSuccess:
+	default:
+		return nil, fmt.Errorf("DNS 错误码：%d", msg.RCode)
+	}
 	var ips []net.IP
-	for i := 0; i < int(ancount) && offset < len(resp); i++ {
-		// 跳过名字（可能是指针）
-		for offset < len(resp) && resp[offset] != 0 && (resp[offset]&0xC0) == 0 {
-			labelLen := int(resp[offset])
-			offset += labelLen + 1
+	for _, answer := range msg.Answers {
+		if answer.Header.Class != dnsmessage.ClassINET || answer.Header.Type != q.Type {
+			continue
 		}
-		if offset < len(resp) && (resp[offset]&0xC0) == 0xC0 {
-			offset += 2 // 指针
-		} else if offset < len(resp) {
-			offset++ // 结束符
+		switch body := answer.Body.(type) {
+		case *dnsmessage.AResource:
+			ips = append(ips, net.IP(body.A[:]))
+		case *dnsmessage.AAAAResource:
+			ips = append(ips, net.IP(body.AAAA[:]))
 		}
-
-		if offset+10 > len(resp) {
-			break
-		}
-
-		// 类型 (2 bytes)
-		qtype := binary.BigEndian.Uint16(resp[offset : offset+2])
-		offset += 2
-
-		// 类 (2 bytes)
-		offset += 2
-
-		// TTL (4 bytes)
-		offset += 4
-
-		// 数据长度 (2 bytes)
-		rdlength := binary.BigEndian.Uint16(resp[offset : offset+2])
-		offset += 2
-
-		// 数据
-		if offset+int(rdlength) > len(resp) {
-			break
-		}
-
-		switch {
-		case qtype == dnsTypeA && rdlength == 4:
-			ip := make(net.IP, 4)
-			copy(ip, resp[offset:offset+4])
-			ips = append(ips, ip)
-		case qtype == dnsTypeAAAA && rdlength == 16:
-			ip := make(net.IP, 16)
-			copy(ip, resp[offset:offset+16])
-			ips = append(ips, ip)
-		}
-
-		offset += int(rdlength)
 	}
-
 	if len(ips) == 0 {
+		for _, rr := range msg.Authorities {
+			if rr.Header.Type == dnsmessage.TypeSOA {
+				return nil, errNoData
+			}
+		}
+		if len(msg.Authorities) == 0 && len(msg.Answers) == 0 {
+			return nil, errNoData
+		}
 		return nil, fmt.Errorf("无 A/AAAA 记录")
 	}
-
 	return ips, nil
 }

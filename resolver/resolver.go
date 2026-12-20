@@ -78,18 +78,19 @@ type DoHConfig struct {
 
 // CacheConfig DNS 缓存配置
 type CacheConfig struct {
-	Enabled     bool          `toml:"enabled"`
-	Size        int           `toml:"size"`
-	DefaultTTL  time.Duration `toml:"default_ttl"`
-	MaxTTL      time.Duration `toml:"max_ttl"`
-	NegativeTTL time.Duration `toml:"negative_ttl"`
+	CacheNegative bool          `toml:"cache_negative"`
+	Enabled       bool          `toml:"enabled"`
+	Size          int           `toml:"size"`
+	DefaultTTL    time.Duration `toml:"default_ttl"`
+	MaxTTL        time.Duration `toml:"max_ttl"`
+	NegativeTTL   time.Duration `toml:"negative_ttl"`
 }
 
 // DNSRecord 缓存的 DNS 记录
 type DNSRecord struct {
-	IPs      []net.IP
-	Expires  time.Time
-	Negative bool // 是否是否定缓存
+	IPs            []net.IP
+	Expires        time.Time
+	NegativeReason string
 }
 
 // Cache DNS 缓存

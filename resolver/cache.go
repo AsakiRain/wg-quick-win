@@ -2,17 +2,19 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"net"
 	"time"
 )
 
 // CachingResolver 带缓存的 DNS 解析器（装饰器模式）
 type CachingResolver struct {
-	base        Resolver
-	cache       *Cache
-	defaultTTL  time.Duration
-	maxTTL      time.Duration
-	negativeTTL time.Duration
+	base          Resolver
+	cache         *Cache
+	defaultTTL    time.Duration
+	maxTTL        time.Duration
+	cacheNegative bool
+	negativeTTL   time.Duration
 }
 
 // NewCachingResolver 创建带缓存的 DNS 解析器
@@ -33,11 +35,12 @@ func NewCachingResolver(base Resolver, config CacheConfig) *CachingResolver {
 	}
 
 	return &CachingResolver{
-		base:        base,
-		cache:       NewCache(config),
-		defaultTTL:  defaultTTL,
-		maxTTL:      maxTTL,
-		negativeTTL: negativeTTL,
+		base:          base,
+		cache:         NewCache(config),
+		defaultTTL:    defaultTTL,
+		maxTTL:        maxTTL,
+		cacheNegative: config.CacheNegative,
+		negativeTTL:   negativeTTL,
 	}
 }
 
@@ -50,10 +53,11 @@ func (r *CachingResolver) Name() string {
 func (r *CachingResolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
 	// 尝试从缓存获取
 	if record, ok := r.cache.Get(host); ok {
-		if record.Negative {
+		if record.NegativeReason != "" {
 			return nil, &net.DNSError{
-				Err:  "NXDOMAIN (cached)",
-				Name: host,
+				Err:        record.NegativeReason + " (cached)",
+				IsNotFound: true,
+				Name:       host,
 			}
 		}
 		return record.IPs, nil
@@ -64,12 +68,19 @@ func (r *CachingResolver) Resolve(ctx context.Context, host string) ([]net.IP, e
 
 	now := time.Now()
 	if err != nil {
-		// 缓存否定结果
-		r.cache.Set(host, &DNSRecord{
-			Negative: true,
-			Expires:  now.Add(r.negativeTTL),
-		})
+		if r.cacheNegative && ctx.Err() == nil {
+			if reason := negativeReason(host, err); reason != "" {
+				r.cache.Set(host, &DNSRecord{
+					NegativeReason: reason,
+					Expires:        now.Add(r.negativeTTL),
+				})
+			}
+		}
 		return nil, err
+	}
+
+	if len(ips) == 0 {
+		return nil, nil
 	}
 
 	// 计算 TTL
@@ -85,6 +96,21 @@ func (r *CachingResolver) Resolve(ctx context.Context, host string) ([]net.IP, e
 	})
 
 	return ips, nil
+}
+
+func negativeReason(host string, err error) string {
+	switch {
+	case errors.Is(err, errNXDomain):
+		return errNXDomain.Error()
+	case errors.Is(err, errNoData):
+		return errNoData.Error()
+	}
+	// 仅接受系统解析器直接返回的错误，避免缓存代理或 DoH 服务器自身的解析失败。
+	if dnsErr, ok := err.(*net.DNSError); ok && dnsErr.Name == host && dnsErr.IsNotFound &&
+		!dnsErr.IsTimeout && !dnsErr.IsTemporary {
+		return dnsErr.Err
+	}
+	return ""
 }
 
 // Invalidate 使缓存失效

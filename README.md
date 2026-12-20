@@ -223,7 +223,13 @@ DNS resolver 通过 `[enhanced_dns].default_resolver` 选择：
 ```toml
 [enhanced_dns]
 default_resolver = "system" # 可选：system, doh, dot
+
+[enhanced_dns.cache]
+enabled = true
+cache_negative = false
 ```
+
+默认只缓存成功的解析结果。将 `cache_negative` 设为 `true` 后，域名不存在（NXDOMAIN）或没有对应地址记录（NODATA）的结果会缓存 60 秒。EOF、超时和 SERVFAIL 始终允许下次查询重试。
 
 `socks5` 和 `http` 不是 resolver 名称，不能填到 `default_resolver`。它们只在 `default_resolver = "doh"` 或 `"dot"` 时作为传输代理使用；两者同时启用时优先使用 SOCKS5。
 

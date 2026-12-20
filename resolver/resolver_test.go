@@ -2,7 +2,12 @@ package resolver
 
 import (
 	"context"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -179,33 +184,95 @@ func TestCachingResolver(t *testing.T) {
 	}
 }
 
-// TestCachingResolverNegative 测试否定缓存
 func TestCachingResolverNegative(t *testing.T) {
-	mockBase := &mockResolver{
-		resolveFunc: func(ctx context.Context, host string) ([]net.IP, error) {
-			return nil, &net.DNSError{Err: "NXDOMAIN", Name: host}
-		},
+	for _, tc := range []struct {
+		name           string
+		failure        error
+		enable, cached bool
+	}{
+		{"default", errNXDomain, false, false},
+		{"NXDOMAIN", errNXDomain, true, true},
+		{"NODATA", errNoData, true, true},
+		{"system", &net.DNSError{Name: "example.org", Err: "no such host", IsNotFound: true}, true, true},
+		{"timeout", context.DeadlineExceeded, true, false},
+		{"cancel", context.Canceled, true, false},
+		{"dial", &net.OpError{Op: "dial", Err: &net.DNSError{IsNotFound: true, Name: "server"}}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			base := &mockResolver{resolveFunc: func(context.Context, string) ([]net.IP, error) {
+				calls++
+				return nil, tc.failure
+			}}
+			r := NewCachingResolver(base, CacheConfig{CacheNegative: tc.enable})
+			r.Resolve(t.Context(), "example.org")
+			_, err := r.Resolve(t.Context(), "example.org")
+			if err == nil || strings.Contains(err.Error(), "(cached)") != tc.cached || (calls == 1) != tc.cached {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+		})
 	}
+}
 
-	config := CacheConfig{
-		Enabled:     true,
-		Size:        100,
-		NegativeTTL: 1 * time.Minute,
+func TestDoHNegativeCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cached string
+	}{
+		{"EOF", ""}, {"mixed", ""}, {"SERVFAIL", ""}, {"truncated", ""}, {"NXDOMAIN", "NXDOMAIN"}, {"NODATA", "NODATA"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query, _ := io.ReadAll(r.Body)
+				n := calls.Add(1)
+				if n > 2 {
+					w.Write(testDNSResponse(query, net.IPv4(192, 0, 2, 1)))
+					return
+				}
+				resp := testDNSNoAnswerResponse(query)
+				switch tc.name {
+				case "EOF":
+					panic(http.ErrAbortHandler)
+				case "mixed":
+					if n == 1 {
+						panic(http.ErrAbortHandler)
+					}
+				case "SERVFAIL":
+					resp[3] |= 2
+				case "truncated":
+					resp[2] |= 2
+				case "NXDOMAIN":
+					resp[3] |= 3
+				}
+				w.Write(resp)
+			}))
+			defer srv.Close()
+			base := NewDoHResolver(DoHConfig{Endpoints: []string{srv.URL}, Insecure: true})
+			r := NewCachingResolver(base, CacheConfig{CacheNegative: true})
+			_, err := r.Resolve(t.Context(), "example.org")
+			if err == nil || calls.Load() != 2 {
+				t.Fatalf("first lookup: %v calls=%d", err, calls.Load())
+			}
+			ips, err := r.Resolve(t.Context(), "example.org")
+			if tc.cached != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.cached+" (cached)") || calls.Load() != 2 {
+					t.Fatalf("cached: %v", err)
+				}
+			} else if err != nil || len(ips) != 1 || calls.Load() != 3 {
+				t.Fatalf("retry: %v %v", ips, err)
+			}
+		})
 	}
+}
 
-	resolver := NewCachingResolver(mockBase, config)
-	ctx := context.Background()
-
-	// 第一次解析（失败）
-	_, err := resolver.Resolve(ctx, "nonexistent.com")
-	if err == nil {
-		t.Error("应该返回错误")
-	}
-
-	// 第二次解析（应该命中否定缓存）
-	_, err = resolver.Resolve(ctx, "nonexistent.com")
-	if err == nil {
-		t.Error("应该返回错误（否定缓存）")
+func TestDoHMulticast(t *testing.T) {
+	r := NewCachingResolver(NewDoHResolver(DoHConfig{Endpoints: []string{"https://233.5.5.5/dns-query"}}), CacheConfig{CacheNegative: true})
+	for range 2 {
+		_, err := r.Resolve(t.Context(), "example.org")
+		if err == nil || !strings.Contains(err.Error(), "组播地址") {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
 }
 

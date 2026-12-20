@@ -56,6 +56,8 @@ user_agent = "wg-quick-win/1.0"
 
 [enhanced_dns.cache]
 enabled = true
+# 是否缓存 NXDOMAIN / NODATA（60 秒）。网络错误始终允许重试。
+cache_negative = false
 max_entries = 1000
 default_ttl = 300
 max_ttl = 3600

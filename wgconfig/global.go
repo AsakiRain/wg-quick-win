@@ -231,6 +231,7 @@ type DoHConfig struct {
 
 // CacheConfig DNS 缓存配置
 type CacheConfig struct {
+	CacheNegative bool `toml:"cache_negative"`
 	// Enabled 启用缓存
 	Enabled bool `toml:"enabled"`
 

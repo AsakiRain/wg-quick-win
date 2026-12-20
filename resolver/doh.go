@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -103,7 +104,7 @@ func (r *DoHResolver) Resolve(ctx context.Context, host string) ([]net.IP, error
 		if err == nil {
 			return ips, nil
 		}
-		lastErr = err
+		lastErr = lookupFailure(lastErr, err)
 	}
 
 	if lastErr != nil {
@@ -113,11 +114,16 @@ func (r *DoHResolver) Resolve(ctx context.Context, host string) ([]net.IP, error
 }
 
 func (r *DoHResolver) resolveAllWithEndpoint(ctx context.Context, host, endpoint string) ([]net.IP, error) {
+	if u, err := url.Parse(endpoint); err == nil {
+		if ip := net.ParseIP(u.Hostname()); ip.IsMulticast() {
+			return nil, fmt.Errorf("DoH 地址 %s 是组播地址，无法建立 TCP 连接，请检查 enhanced_dns.doh.endpoints", ip)
+		}
+	}
 	var lastErr error
 	for _, qtype := range []uint16{dnsTypeA, dnsTypeAAAA} {
 		ips, err := r.resolveWithEndpoint(ctx, host, endpoint, qtype)
 		if err != nil {
-			lastErr = err
+			lastErr = lookupFailure(lastErr, err)
 			continue
 		}
 		return ips, nil
@@ -167,7 +173,7 @@ func (r *DoHResolver) resolveWithEndpoint(ctx context.Context, host, endpoint st
 	}
 
 	// 解析 DNS 响应
-	return parseDNSResponse(body)
+	return parseDNSResponse(body, host, qtype)
 }
 
 func (r *DoHResolver) resolveWithGet(ctx context.Context, host, endpoint string, qtype uint16) ([]net.IP, error) {
@@ -210,7 +216,7 @@ func (r *DoHResolver) resolveWithGet(ctx context.Context, host, endpoint string,
 	}
 
 	// 解析 DNS 响应
-	return parseDNSResponse(body)
+	return parseDNSResponse(body, host, qtype)
 }
 
 // DoHJSONResponse JSON 格式的 DoH 响应
